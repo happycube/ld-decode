@@ -3812,6 +3812,9 @@ class LDdecode:
             stable = 0 if moved else stable + 1
             prev = nf
 
+        if ended != "end of input" and getattr(self, "pal_vits_eq", False):
+            self._vitseq_warmup(entry)
+
         if not self.deemp_calibrated and self._deemp_burst_samples:
             # Ran out of lookahead (short capture) before collecting the
             # full sample pool; a single field's burstmedian is already a
@@ -3845,6 +3848,55 @@ class LDdecode:
             self._deemp_adjusted_last = True
         return (agc_moved or deemp_moved or self.mtf_level != mtf0
                 or self.rf.DecoderParams.get("video_eq_auto") != veq0)
+
+    def _vitseq_warmup(self, entry):
+        """Make the write-side VITS EQ's first fit (--pal_vits_eq) before
+        the first commit, on the fields the commit will write first.
+
+        The EQ pools only fields decoded under the decode filters that
+        stand (checkVitsEQ), so a filter that settles late in the pass
+        leaves it short of its vits_eq.MIN_FIELDS fields.  The commit then
+        made the fit a few fields into the written output, once its own
+        first fields had filled the pool, and those fields went out
+        without it.  Here, once everything else has settled, the opening
+        fields are decoded under the settled parameters (as the commit
+        will decode them) and fed to the EQ alone, until it has its
+        usual first fit: the same pool, so the same fit, now in force
+        from the first written field.  No other loop sees these fields,
+        and the commit pools them again in place (pool_reading), so the
+        refit count is set back by as many fields as were fed here.
+        At most MIN_FIELDS fields."""
+        if self._vitseq_decided or not self._vitseq_samples:
+            return
+        prev = self.fieldstack[0]
+        independent = entry.get("independent", False)
+        pos, fed = entry["start"], 0
+        for i in range(vits_eq.MIN_FIELDS):
+            if i == 0:
+                # the first field as the commit re-decodes it
+                nf, off = self.decodefield(
+                    pos, self.mtf_level, None if independent else prev,
+                    entry["initphase"], wide=(prev is None),
+                    trust_window=independent)
+            else:
+                nf, off = self.decodefield(pos, self.mtf_level, prev,
+                                           entry["initphase"])
+            if nf is None or off is None:
+                break
+            pos += off
+            if not nf.valid:
+                continue
+            self.decode_stage2(nf)
+            self.checkVitsEQ(nf)
+            fed += 1
+            if self._vitseq_decided:
+                break
+            prev = nf
+        logs.logger.debug("VITS EQ: %d opening fields fed to it before the "
+                          "first commit (%s)", fed,
+                          "decided" if self._vitseq_decided else "undecided")
+        if self._vitseq_decided:
+            self._vitseq_since_fit = -fed
 
     def calibrate(self, f, metrics, redos):
         """Fold one decoded field's measurements into the calibration
