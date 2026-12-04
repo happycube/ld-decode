@@ -135,6 +135,42 @@ names, and judged against
 the same kind of list for those decodes; the two differ where the pass changes
 what a cut settles to.
 
+Every list above is recorded from decodes that leave the RF as it is
+(`--no_audio_carrier_cancel --no_crystal_lines --no_chroma_leak`). The ten PAL
+radius cuts are decoded a third time as a user decodes them, the RF cleaned
+(the default), into `testout/cleaned/`, and judged against
+[`analysis/vits_known_deviations_cleaned.toml`](https://github.com/happycube/ld-decode/blob/main/analysis/vits_known_deviations_cleaned.toml).
+Its entries keep the default list's owner and reason where that list has the
+same check; the cleaning moves readings both ways (three of
+`domesday-ds2-community-north`'s deviations pass with it), and the one fault
+only the cleaned decode has, a 2T reading of `industrial-lv-side1-inner`,
+carries its own reason: it is the LD-V4300D's clock taken out of that cut's
+RF, which rev 8's `--V4300D_coherent_subtract` moves the same way.
+
+That decode holds the MTF servo (`--no_mtf_servo`). The servo adopts its level
+in steps, so a cleaning that changes the RF by a hair can send it to the next
+step and move the 2T pulse and the chroma it feeds forward by a large part of
+their bands (an improvement to the clock lines moved
+`domesday-ds2-community-north-middle`'s gain ratio from 0.322 to 0.326 that
+way, while with the servos held it read 0.224 with or without it); the lane
+would then judge the servo's step, not the cleaning. Held, readings move only
+with what the cleaning does to them: between two versions of the clock lines,
+by 0.35 of a band at most, mostly towards nominal. The servo is judged by the
+sweep, where it runs. Holding it leaves the 2T pulse and the upper multiburst
+packets uncompensated, so the cleaned list carries more of them, each with that
+reason.
+
+Each cleaned cut is also decoded alike with the RF as it is
+(`testout/cleaned-as-it-is/`), and `analysis/cleaning_noise.py` compares the
+two on their blank VBI lines (`cleaning-noise-<cut>`): each line's rms after a
+straight line is taken off, within the video band (5.5 MHz PAL), paired frame
+by frame. It fails when the cleaned decode is noisier by more than three
+standard errors of the change. The band matters: on some PAL cuts 80-94 % of a
+blank line's power sits above it, in steady lines no monitor shows, which
+would swamp what the cleaning does to the picture. The VITS checks judge
+levels and responses; this is the one that says whether the picture got
+noisier.
+
 The six-frame PAL clip the functional lane decodes (`decode-pal-cvbs`, judged by
 `conformance-pal-vits`) is carried in the default list too, under the name
 `pal-cvbs`. It is decoded with `-t 1`, so its readings do not depend on the

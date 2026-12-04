@@ -592,42 +592,51 @@ def unit_phasor(s):
 
 @njit(cache=True, nogil=True)
 def _line_sums(signal, phasor, level, start, stop, steps):
-    """One pass over start..stop for coherent_line_estimate: sum level,
-    sum level^2, and sum z, sum z level for z = signal conj(phasor) - and
-    again for z turned by each of steps per sample (the control fits)."""
+    """One pass over start..stop for coherent_line_estimate: the sums of
+    level^1..4, and sum z level^p (p = 0, 1, 2) for z = signal conj(phasor)
+    - and again for z turned by each of steps per sample (the control
+    fits): b[3 i + p], i = 0 for the line and 1.. for the controls."""
     k = len(steps)
-    s1 = 0.0
-    s2 = 0.0
-    b = np.zeros(2 * (k + 1), dtype=np.complex128)
+    s = np.zeros(4, dtype=np.float64)
+    b = np.zeros(3 * (k + 1), dtype=np.complex128)
     rot = np.ones(k, dtype=np.complex128)
     for j in range(start, stop):
         z = signal[j] * np.conj(phasor[j])
         lv = level[j]
-        s1 += lv
-        s2 += lv * lv
+        lv2 = lv * lv
+        s[0] += lv
+        s[1] += lv2
+        s[2] += lv2 * lv
+        s[3] += lv2 * lv2
         b[0] += z
         b[1] += z * lv
+        b[2] += z * lv2
         for i in range(k):
             zr = z * rot[i]
-            b[2 + 2 * i] += zr
-            b[3 + 2 * i] += zr * lv
+            b[3 + 3 * i] += zr
+            b[4 + 3 * i] += zr * lv
+            b[5 + 3 * i] += zr * lv2
             rot[i] *= steps[i]
-    return s1, s2, b
+    return s, b
 
 
 def coherent_line_estimate(signal, phasor, level, fit, fs_hz,
                            control_offsets_hz=(37e3, -53e3)):
     """The part of signal that is a line locked to phasor, with an amplitude
-    that may follow level: (c0 + c1 level) phasor for complex c0, c1, fitted
-    by least squares over signal[fit].  Returned at full length, for the
-    caller to subtract.
+    that may follow level: (c0 + c1 level + c2 level^2) phasor for complex
+    c0, c1, c2, fitted by least squares over signal[fit].  Returned at full
+    length, for the caller to subtract.
+
+    The amplitude is a curve in the level, not a straight line: on some
+    discs (the Domesday cuts) the coupling bends with the video level, and
+    a straight line fitted through it is wrong at blanking; where it does
+    not bend, c2 comes out near zero.
 
     signal and phasor are analytic signals on one lattice (band_baseband;
     a real line Re(w phasor) has the analytic signal w phasor), and phasor
-    has unit magnitude, so with z = signal conj(phasor) the normal
-    equations are G c = [sum z, sum z level], G = [[n, sum level],
-    [sum level, sum level^2]]: a 2x2 complex solve, not a fit over the
-    block.
+    has unit magnitude, so with z = signal conj(phasor) and u the level
+    centred and scaled, the normal equations are G c = [sum z u^p],
+    G[p, q] = sum u^(p+q): a 3x3 complex solve, not a fit over the block.
 
     Whatever else signal holds near the line's frequency (picture, noise)
     projects onto the model too, and for a weak line that error is as big
@@ -640,27 +649,33 @@ def coherent_line_estimate(signal, phasor, level, fit, fs_hz,
     n = len(signal)
     start, stop, _ = fit.indices(n)
     m = stop - start
-    steps = np.exp(-2j * np.pi * np.asarray(control_offsets_hz, dtype=np.float64) / fs_hz)
-    s1, s2, b = _line_sums(signal, phasor, level, start, stop, steps)
-    det = m * s2 - s1 * s1
-    if det <= 0:
+    if m <= 0:
         return np.zeros(n, dtype=np.complex128), 0.0
+    steps = np.exp(-2j * np.pi * np.asarray(control_offsets_hz, dtype=np.float64) / fs_hz)
+    # Fitted against the level centred and scaled, so the curve's terms are
+    # near orthogonal; the minimum-norm solve leaves to the constant what a
+    # level that barely moves cannot tell apart.
+    lv = np.asarray(level, dtype=np.float64)
+    mid = float(np.mean(lv[start:stop]))
+    spread = float(np.std(lv[start:stop]))
+    u = (lv - mid) / spread if spread > 0 else np.zeros_like(lv)
+    s, b = _line_sums(signal, phasor, u, start, stop, steps)
+    moments = np.concatenate(([float(m)], s))
+    gram = np.array([[moments[p + q] for q in range(3)] for p in range(3)])
+    inv = np.linalg.pinv(gram, rcond=1e-9, hermitian=True)
 
-    def solve(b0, b1):
-        c0 = (s2 * b0 - s1 * b1) / det
-        c1 = (m * b1 - s1 * b0) / det
-        # mean of Re(w phasor)^2 = mean |w|^2 / 2, w = c0 + c1 level
-        power = 0.5 * (abs(c0) ** 2 * m + 2 * (c0 * c1.conjugate()).real * s1
-                       + abs(c1) ** 2 * s2) / m
-        return (c0, c1), power
+    def solve(rhs):
+        c = inv @ rhs
+        # mean of Re(w phasor)^2 = mean |w|^2 / 2, w = c0 + c1 u + c2 u^2
+        return c, 0.5 * float(np.real(np.conj(c) @ gram @ c)) / m
 
-    c, power = solve(b[0], b[1])
+    c, power = solve(b[0:3])
     if power <= 0:
         return np.zeros(n, dtype=np.complex128), 0.0
-    control = np.mean([solve(b[2 + 2 * i], b[3 + 2 * i])[1]
+    control = np.mean([solve(b[3 + 3 * i: 6 + 3 * i])[1]
                        for i in range(len(steps))])
     gain = max(0.0, 1.0 - control / power)
-    return gain * (c[0] + c[1] * level) * phasor, gain
+    return gain * (c[0] + (c[1] + c[2] * u) * u) * phasor, gain
 
 
 def roundfloat(fl, places=3):
