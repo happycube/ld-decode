@@ -242,3 +242,15 @@ def test_a_block_with_no_spur_comes_back_bit_for_bit(rf):
     half = npfft.rfft(noise_block(rng))
 
     np.testing.assert_array_equal(rf.apply_v4300d(half), half)
+
+
+# The subtraction's footprint is built over a run of consecutive bins, where
+# all but the denominator of the Dirichlet kernel follows from one bin to the
+# next.  It has to be the kernel, wherever the run sits against the tone -
+# including passing exactly through it, the removable singularity.
+@pytest.mark.parametrize("f0", [2048.37, 2048.0, 2047.999, 0.5, 3.25, 4096.0])
+def test_the_dirichlet_run_is_the_kernel_over_the_run(rf, f0):
+    count = 4097
+    direct = rf._v4300d_dirichlet(f0 - np.arange(count))
+    run = rf._v4300d_dirichlet_run(f0, count)
+    np.testing.assert_allclose(run, direct, rtol=0, atol=1e-12 * np.abs(direct).max())

@@ -1527,6 +1527,37 @@ class RFDecode:
         out *= mag
         return out
 
+    def _v4300d_dirichlet_run(self, f0, count):
+        """_v4300d_dirichlet(f0 - i) for i = 0 .. count-1: the footprint over
+        a run of consecutive bins, which is how the subtraction uses it.
+
+        With d = f0 - i, sin(pi d) is (-1)**i sin(pi f0), and the phase
+        pi d (N-1)/N steps by a fixed -pi (N-1)/N per bin, so only the
+        denominator sin(pi d / N) is evaluated per bin; the alternating
+        sign and the phase steps come from a table per run length.  One
+        transcendental a bin instead of four.  Agrees with the direct form
+        to ~1e-13, which is the direct form's own rounding of sin(pi d) at
+        d ~ 2048."""
+        N = self.blocklen
+        key = (N, count)
+        cache = getattr(self, "_v4300d_run_cache", None)
+        if cache is None or cache[0] != key:
+            i = np.arange(count)
+            steps = np.where(i % 2, -1.0, 1.0) * np.exp(-1j * np.pi * (N - 1) / N * i)
+            cache = (key, i, steps)
+            self._v4300d_run_cache = cache
+        _, i, steps = cache
+        d = f0 - i
+        den = np.sin(np.pi * d / N)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mag = np.where(np.abs(den) > 1e-12, np.sin(np.pi * f0) / den, np.nan)
+        out = (np.exp(1j * np.pi * f0 * (N - 1) / N) * steps) * mag
+        # the removable singularity, where the run passes exactly through f0
+        hit = ~np.isfinite(mag)
+        if hit.any():
+            out[hit] = self._v4300d_dirichlet(d[hit])
+        return out
+
     def _v4300d_refine_subtract(self, X, k, fit_bins=64, cut_bins=2048):
         """Refine the frequency of the tone near FFT bin k, estimate its
         complex amplitude, and subtract its spectral footprint from X in
@@ -1579,10 +1610,12 @@ class RFDecode:
         # cut is a view, so this subtracts in place; indexing with mc would
         # gather cut_bins complex128 out of X and scatter them back
         cut = X[lo:hi]
-        cut -= c * self._v4300d_dirichlet(fbin - mc)
-        # keep the spectrum that of a real signal.  X[N - mc] is that same
-        # run reversed, so it slices too.
-        X[N - hi + 1 : N - lo + 1] = np.conj(cut[::-1])
+        cut -= c * self._v4300d_dirichlet_run(fbin - lo, hi - lo)
+        if len(X) == N:
+            # keep the spectrum that of a real signal.  X[N - mc] is that
+            # same run reversed, so it slices too.  A positive half (what
+            # apply_v4300d passes) has no negative bins to keep in step.
+            X[N - hi + 1 : N - lo + 1] = np.conj(cut[::-1])
         return fbin * fpb
 
     def v4300d_coherent_subtract(self, indata_fft, maxlines=10):
@@ -1943,20 +1976,19 @@ class RFDecode:
     def apply_v4300d(self, indata_fft):
         """PAL LD-V4300D spur removal, if enabled.  Takes and returns the
         positive-frequency half of the block's spectrum, and returns it
-        unchanged (not a copy) when the workaround is off.
-
-        The subtractor itself works on the whole spectrum, because it keeps
-        the block real by mirroring each line it removes into the negative
-        half.  Building that mirror is the only reason the block path would
-        need one, so it is built here, inside the option: a decode without
-        the workaround never pays for it.
+        unchanged (not a copy) when the workaround is off or finds no
+        line: bin for bin the positive half of what the subtractor makes of
+        the whole spectrum, without building that whole spectrum.
         """
 
         if self.system != "PAL" or not self.PAL_V4300D_CoherentSubtract:
             return indata_fft
 
-        whole = self.v4300d_coherent_subtract(self.mirror_spectrum(indata_fft))
-        return whole[: indata_fft.shape[0]]
+        # Every bin the subtractor reads or changes lies in the positive
+        # half - the search window and each line's +-cut_bins footprint sit
+        # far below Nyquist - and the negative half it would keep in step
+        # is thrown away here, so it runs on the half directly.
+        return self.v4300d_coherent_subtract(indata_fft)
 
     #: Half-width of the RF band taken around each audio carrier for its
     #: phase reference: NTSC's +-100 kHz deviation with room for the
