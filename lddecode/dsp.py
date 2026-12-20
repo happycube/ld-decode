@@ -298,6 +298,73 @@ def scale_spline(buf, dsout, out_start, xq, breaks, coeffs, sinc_lut,
             dsout[c0 + c - out_start] = levels[c] * result
 
 
+@njit(nogil=True, cache=True, fastmath=True)
+def scale_spline_pair(buf, image, dsout, dsclean, out_start, xq, breaks,
+                      coeffs, sinc_lut, samples_per_line,
+                      wow_level_adjust_smoothing=0, level_adjust_threshold=15):
+    """scale_spline of buf into dsout and of buf - image into dsclean, in
+    one pass: the wow spline, its outlier medians, the level smoothing and
+    every pixel's interpolation weights are the same for both, so they are
+    found once and only the multiply-adds are done twice.  buf - image is
+    formed sample by sample in float32, as Field.image_cleaned_demod
+    formed it whole, so no cleaned copy of the field is built."""
+    median, mad = _wow_median_mad(breaks, coeffs, xq)
+    threshold = level_adjust_threshold * mad if mad > 0 else 0.001
+
+    smooth = wow_level_adjust_smoothing > 0
+    alpha = 0.0
+    if smooth:
+        alpha = 1 / (wow_level_adjust_smoothing * samples_per_line)
+    one_minus_alpha = 1 - alpha
+
+    half_taps_m1 = (sinc_tap_count // 2) - 1
+
+    locs = np.empty(SPLINE_CHUNK, dtype=np.float64)
+    levels = np.empty(SPLINE_CHUNK, dtype=np.float64)
+
+    end = out_start + len(dsout)
+    level_prev = 0.0
+    for c0 in range(0 if smooth else out_start, end, SPLINE_CHUNK):
+        m = min(SPLINE_CHUNK, end - c0)
+        _piecewise_poly_eval(breaks, coeffs, xq[c0 : c0 + m], locs, levels)
+
+        for c in range(m):
+            wow = levels[c]
+            if abs(wow - median) > threshold:
+                levels[c] = median
+        if smooth:
+            for c in range(m):
+                if c0 + c > 0:
+                    levels[c] = alpha * levels[c] + one_minus_alpha * level_prev
+                level_prev = levels[c]
+
+        for c in range(max(0, out_start - c0), m):
+            coord = locs[c]
+            coord_int = int(coord)
+            frac = coord - coord_int
+
+            phase_pos = frac * sinc_phase_count
+            phase_start = int(phase_pos)
+            phase_alpha = np.float32(phase_pos - phase_start)
+
+            w_start = sinc_lut[phase_start]
+            w_end = sinc_lut[phase_start + 1]
+
+            start = coord_int - half_taps_m1
+
+            result = 0.0
+            clean = 0.0
+            for t in range(sinc_tap_count):
+                ws = w_start[t]
+                w = ws + phase_alpha * (w_end[t] - ws)
+                v = buf[start + t]
+                result += v * w
+                clean += (v - image[start + t]) * w
+
+            dsout[c0 + c - out_start] = levels[c] * result
+            dsclean[c0 + c - out_start] = levels[c] * clean
+
+
 @njit(cache=True)
 def genwave(rate, freq, initialphase=0):
     """ Generate an FM waveform from target frequency data """

@@ -19,6 +19,7 @@ from lddecode.dsp import (
     scale_field,
     scale_positions,
     scale_spline,
+    scale_spline_pair,
     spline_pieces,
 )
 from lddecode.rfdecode import RFDecode
@@ -82,6 +83,36 @@ def test_matches_the_lattice_path_bit_for_bit(lut, k, bc_type):
     scale_spline(buf, got, 0, pos, breaks, coeffs, lut, 709379 / 625.0)
 
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+
+
+@pytest.mark.parametrize("k, bc_type", METHODS)
+@pytest.mark.parametrize("smoothing", [0, 1.5])
+def test_the_pair_is_two_single_passes_bit_for_bit(lut, k, bc_type, smoothing):
+    """Field.downscale resamples demod and demod less the image line in one
+    pass: each output has to be what scale_spline makes of its own input,
+    the cleaned one formed in float32 as image_cleaned_demod forms it."""
+    buf, expected, actual = field(4)
+    rng = np.random.default_rng(5)
+    image = (2e3 * rng.standard_normal(len(buf))).astype(np.float32)
+    lineoffset, outlines = 2, 34
+    out_start = OUTLINELEN * (lineoffset + 1)
+    xq = np.arange((outlines + lineoffset + 1) * OUTLINELEN) * (INLINELEN / OUTLINELEN)
+    breaks, coeffs = spline_pieces(expected, actual, k=k, bc_type=bc_type)
+
+    want = np.zeros(outlines * OUTLINELEN, np.float32)
+    want_clean = np.zeros_like(want)
+    scale_spline(buf, want, out_start, xq, breaks, coeffs, lut, OUTLINELEN,
+                 wow_level_adjust_smoothing=smoothing)
+    scale_spline(buf - image, want_clean, out_start, xq, breaks, coeffs, lut,
+                 OUTLINELEN, wow_level_adjust_smoothing=smoothing)
+
+    got = np.zeros_like(want)
+    got_clean = np.zeros_like(want)
+    scale_spline_pair(buf, image, got, got_clean, out_start, xq, breaks, coeffs,
+                      lut, OUTLINELEN, wow_level_adjust_smoothing=smoothing)
+
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+    np.testing.assert_array_equal(got_clean.view(np.uint32), want_clean.view(np.uint32))
 
 
 @pytest.mark.parametrize("counts", [

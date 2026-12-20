@@ -47,6 +47,7 @@ from .dsp import (
     rms,
     scale,
     scale_spline,
+    scale_spline_pair,
     select_band,
     spline_pieces,
 )
@@ -1445,6 +1446,31 @@ class Field:
         outscale = self.inlinelen / self.outlinelen
         npixels = (self.outlinecount + self.lineoffset + 1) * self.outlinelen
         breaks, coeffs = self.wow_spline()
+        video = self.data["video"]
+        if (final and channel == "demod"
+                and "demod_image" in (video.dtype.names or ())):
+            # dspicture stays as main decodes it, for the servos and
+            # metrics; the written picture loses the image beat.  One pass
+            # resamples both.
+            dsclean = np.zeros((linesout * outwidth), dtype=np.float32)
+            scale_spline_pair(
+                video["demod"].astype(np.float32, copy=False),
+                video["demod_image"].astype(np.float32, copy=False),
+                dsout,
+                dsclean,
+                outwidth * (self.lineoffset + 1),
+                np.arange(npixels) * outscale,
+                breaks,
+                coeffs,
+                self.rf.downscale_sinc_lut,
+                outwidth,
+                wow_level_adjust_smoothing=self.wow_level_adjust_smoothing
+            )
+            self._efm_for_downscale()
+            self.dspicture = self.hz_to_output(dsout)
+            self.dspicture_out = self.hz_to_output(dsclean)
+            return self.dspicture_out, self.dsaudio, self.efmout
+
         scale_spline(
             self.data["video"][channel].astype(np.float32, copy=False),
             dsout,
@@ -1457,6 +1483,16 @@ class Field:
             wow_level_adjust_smoothing=self.wow_level_adjust_smoothing
         )
 
+        self._efm_for_downscale()
+
+        if final:
+            dsout = self.hz_to_output(dsout)
+            self.dspicture = dsout
+            self.dspicture_out = None
+
+        return dsout, self.dsaudio, self.efmout
+
+    def _efm_for_downscale(self):
         if self.rf.decode_digital_audio:
             if getattr(self.rf, "tbc_efm", False):
                 self.efmout = self.efm_tbc()
@@ -1466,31 +1502,6 @@ class Field:
                 ]
         else:
             self.efmout = None
-
-        if final:
-            dsout = self.hz_to_output(dsout)
-            self.dspicture = dsout
-            self.dspicture_out = None
-            cleaned = self.image_cleaned_demod() if channel == "demod" else None
-            if cleaned is not None:
-                # dspicture stays as main decodes it, for the servos and
-                # metrics; the written picture loses the image beat.
-                dsclean = np.zeros((linesout * outwidth), dtype=np.float32)
-                scale_spline(
-                    cleaned,
-                    dsclean,
-                    outwidth * (self.lineoffset + 1),
-                    np.arange(npixels) * outscale,
-                    breaks,
-                    coeffs,
-                    self.rf.downscale_sinc_lut,
-                    outwidth,
-                    wow_level_adjust_smoothing=self.wow_level_adjust_smoothing
-                )
-                self.dspicture_out = self.hz_to_output(dsclean)
-                return self.dspicture_out, self.dsaudio, self.efmout
-
-        return dsout, self.dsaudio, self.efmout
 
     def image_cleaned_demod(self):
         """demod less the PAL audio carriers' image beat (float32), or None

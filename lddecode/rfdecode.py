@@ -39,6 +39,9 @@ from .filters import (
     fft_do_slice_half,
     filtfft,
     gen_bpf_supergauss,
+    image_cancel_line,
+    image_cancel_moments,
+    image_cancel_project,
     polar2z,
     sqsum,
     unwrap_hilbert,
@@ -110,12 +113,6 @@ class _BlockScratch:
         # The video output stack: one filtered spectrum per channel.
         self.video_stack = np.empty((channels, ndemod), dtype=np.complex64)
 
-
-
-def _proj(bk, zz):
-    """bk @ zz for real bk (m x n), complex zz (n), without upcasting bk."""
-    r = bk @ zz.view(np.float64).reshape(-1, 2)
-    return r[:, 0] + 1j * r[:, 1]
 
 
 class RFDecode:
@@ -2101,6 +2098,9 @@ class RFDecode:
         up = np.clip((f - a) / (b - a), 0.0, 1.0)
         dn = np.clip((d - f) / (d - c), 0.0, 1.0)
         band = (0.5 - 0.5 * np.cos(np.pi * up)) * (0.5 - 0.5 * np.cos(np.pi * dn))
+        # float32, so the line's filtering stays in the video stack's
+        # single precision
+        band = band.astype(np.float32)
         self._image_band_cache = (n, band)
         return band
 
@@ -2155,25 +2155,35 @@ class RFDecode:
         stop = (bl - self.blockcut_end) * L // bl
         n = stop - start
 
-        # Per-geometry constants: the fit-band and level masks and the two
-        # off-frequency control phasors depend only on L, fs and the cut.
+        # Per-geometry constants: the fit band's rfft bins, the level
+        # low-pass and the two off-frequency control rotations over the kept
+        # span depend only on L, fs and the cut.
         key = (L, fs, start, stop)
         cache = getattr(self, "_image_cancel_cache", None)
         if cache is None or cache[0] != key:
-            fr = np.fft.fftfreq(L, 1.0 / fs)
+            fr = np.fft.rfftfreq(L, 1.0 / fs)
             lo_hz, hi_hz = self.IMAGE_CANCEL_BAND_HZ
+            bins = np.nonzero((fr >= lo_hz) & (fr <= hi_hz))[0]
+            low = (fr < self.IMAGE_CANCEL_LEVEL_HZ).astype(np.float32)
             t = np.arange(n)
-            cache = (key, (fr >= lo_hz) & (fr <= hi_hz),
-                     np.abs(fr) < self.IMAGE_CANCEL_LEVEL_HZ,
-                     [np.exp(-2j * np.pi * off / fs * t) for off in (37e3, -53e3)])
+            rotations = [np.exp(-2j * np.pi * off / fs * t).astype(np.complex64)
+                         for off in (37e3, -53e3)]
+            cache = (key, bins[0], bins[-1] + 1, low, rotations)
             self._image_cancel_cache = cache
-        _, band, low, controls = cache
+        _, b0, b1, low, (e1, e2) = cache
 
-        # The demod's analytic signal in the fit band, and the level.
-        dspec = npfft.fft(demod)
-        sig = npfft.ifft(np.where(band, 2 * dspec, 0))
-        level = (npfft.ifft(np.where(low, dspec, 0)).real - SP["ire0"]) / (
-            100 * SP["hz_ire"])
+        # Single precision throughout but for the sums and the 4x4 solve:
+        # the line is a few kHz in a demod good to ~1.4 kHz a 10-bit step,
+        # and float32 holds it to ~1e-4 of a step.
+        # The demod's analytic signal in the fit band (its positive bins,
+        # doubled), and the level.
+        dspec = npfft.rfft(demod)
+        sb = np.zeros(L, dtype=np.complex64)
+        sb[b0:b1] = 2 * dspec[b0:b1]
+        sig = npfft.ifft(sb)
+        level = npfft.irfft(dspec * low, L)
+        level -= SP["ire0"]
+        level /= 100 * SP["hz_ire"]
         kept = slice(start, stop)
         # The polynomial is only known over the levels the block visits:
         # held at its ends beyond them, so a level the block barely holds
@@ -2183,39 +2193,48 @@ class RFDecode:
         # still caption) degrades to a constant fit rather than an
         # ill-conditioned one.
         lo_lv, hi_lv = np.percentile(level[kept], (1, 99))
-        x = (np.clip(level, lo_lv, hi_lv) - 0.5 * (lo_lv + hi_lv)) / max(
-            0.5 * (hi_lv - lo_lv), 0.05)
+        x = ((np.clip(level, lo_lv, hi_lv) - 0.5 * (lo_lv + hi_lv)) / max(
+            0.5 * (hi_lv - lo_lv), 0.05)).astype(np.float32)
 
-        pv = unit_phasor(hilbert)
-        order = self.IMAGE_CANCEL_ORDER
-        basis = np.stack([x ** k for k in range(order + 1)])
-        bk = np.ascontiguousarray(basis[:, kept])
-        G = bk @ bk.T
-        Ginv = np.linalg.pinv(G, rcond=1e-9)
+        pv = unit_phasor(hilbert).astype(np.complex64, copy=False)
 
-        def fit(zz):
-            # mean |c @ bk|^2 = c^H G c / n: the fitted line's power without
-            # forming it.
-            c = Ginv @ _proj(bk, zz)
-            return c, 0.5 * float(np.real(np.conj(c) @ (G @ c))) / n
+        # The fit is a cubic in x: its Gram matrix is Hankel,
+        # G[i, j] = sum(x**(i + j)), so it is seven sums, the same for both
+        # carriers.  The kernels fuse the rest - the line's phase, its
+        # projections and the two controls' - into one pass over the block,
+        # and the subtraction into a second.
+        assert self.IMAGE_CANCEL_ORDER == 3
+        G = Ginv = None
 
-        total = np.zeros(L, dtype=np.complex128)
+        def power(c):
+            # mean |c @ basis|^2 = c^H G c / n: the fitted line's power
+            # without forming it.
+            return 0.5 * float(np.real(np.conj(c) @ (G @ c))) / n
+
+        total = np.zeros(L, dtype=np.float32)
         for fa in carriers:
             k0, k1 = int((fa - hw) / fpb), int((fa + hw) / fpb) + 1
-            a = np.zeros(L, dtype=np.complex128)
-            a[k0:k1] = indata_fft[k0:k1]
-            p = pv * np.conj(unit_phasor(npfft.ifft(a)))
-            zk = sig[kept] * np.conj(p[kept])
-            c, power = fit(zk)
-            if power <= 0:
+            ab = np.zeros(L, dtype=np.complex64)
+            ab[k0:k1] = indata_fft[k0:k1]
+            a = npfft.ifft(ab)
+            peak = float(np.abs(a).max())
+            if peak == 0:
                 continue
-            control = np.mean([fit(zk * e)[1] for e in controls])
-            gain = max(0.0, 1.0 - control / power)
-            cg = gain * c
-            line = (cg.real @ basis + 1j * (cg.imag @ basis)) * p
-            sig -= line
-            total += line
-        return total.real
+            # unit_phasor's floor, relative to the carrier's own peak
+            p, y = image_cancel_project(sig, pv, a, 1e-6 * peak, x, start, stop,
+                                        e1, e2)
+            if G is None:
+                M = image_cancel_moments(x, start, stop)
+                G = np.array([[M[i + j] for j in range(4)] for i in range(4)])
+                Ginv = np.linalg.pinv(G, rcond=1e-9)
+            c = Ginv @ y[0]
+            pw = power(c)
+            if pw <= 0:
+                continue
+            control = 0.5 * (power(Ginv @ y[1]) + power(Ginv @ y[2]))
+            gain = max(0.0, 1.0 - control / pw)
+            image_cancel_line(sig, total, p, x, gain * c)
+        return total
 
     def demodblock_sync(self, data=None, fftdata=None, cut=False):
         """Demodulate only the 0.5 MHz path used for vertical-sync detection.
