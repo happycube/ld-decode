@@ -111,6 +111,13 @@ class _BlockScratch:
         self.video_stack = np.empty((channels, ndemod), dtype=np.complex64)
 
 
+
+def _proj(bk, zz):
+    """bk @ zz for real bk (m x n), complex zz (n), without upcasting bk."""
+    r = bk @ zz.view(np.float64).reshape(-1, 2)
+    return r[:, 0] + 1j * r[:, 1]
+
+
 class RFDecode:
     """The core RF decoding code.
 
@@ -2146,15 +2153,25 @@ class RFDecode:
 
         start = -(-self.blockcut * L // bl)
         stop = (bl - self.blockcut_end) * L // bl
+        n = stop - start
+
+        # Per-geometry constants: the fit-band and level masks and the two
+        # off-frequency control phasors depend only on L, fs and the cut.
+        key = (L, fs, start, stop)
+        cache = getattr(self, "_image_cancel_cache", None)
+        if cache is None or cache[0] != key:
+            fr = np.fft.fftfreq(L, 1.0 / fs)
+            lo_hz, hi_hz = self.IMAGE_CANCEL_BAND_HZ
+            t = np.arange(n)
+            cache = (key, (fr >= lo_hz) & (fr <= hi_hz),
+                     np.abs(fr) < self.IMAGE_CANCEL_LEVEL_HZ,
+                     [np.exp(-2j * np.pi * off / fs * t) for off in (37e3, -53e3)])
+            self._image_cancel_cache = cache
+        _, band, low, controls = cache
 
         # The demod's analytic signal in the fit band, and the level.
         dspec = npfft.fft(demod)
-        fr = np.fft.fftfreq(L, 1.0 / fs)
-        lo_hz, hi_hz = self.IMAGE_CANCEL_BAND_HZ
-        band = (fr >= lo_hz) & (fr <= hi_hz)
         sig = npfft.ifft(np.where(band, 2 * dspec, 0))
-        kl = self.IMAGE_CANCEL_LEVEL_HZ
-        low = np.abs(fr) < kl
         level = (npfft.ifft(np.where(low, dspec, 0)).real - SP["ire0"]) / (
             100 * SP["hz_ire"])
         kept = slice(start, stop)
@@ -2172,9 +2189,15 @@ class RFDecode:
         pv = unit_phasor(hilbert)
         order = self.IMAGE_CANCEL_ORDER
         basis = np.stack([x ** k for k in range(order + 1)])
-        Ginv = np.linalg.pinv(basis[:, kept] @ basis[:, kept].T, rcond=1e-9)
-        n = stop - start
-        t = np.arange(n)
+        bk = np.ascontiguousarray(basis[:, kept])
+        G = bk @ bk.T
+        Ginv = np.linalg.pinv(G, rcond=1e-9)
+
+        def fit(zz):
+            # mean |c @ bk|^2 = c^H G c / n: the fitted line's power without
+            # forming it.
+            c = Ginv @ _proj(bk, zz)
+            return c, 0.5 * float(np.real(np.conj(c) @ (G @ c))) / n
 
         total = np.zeros(L, dtype=np.complex128)
         for fa in carriers:
@@ -2182,23 +2205,14 @@ class RFDecode:
             a = np.zeros(L, dtype=np.complex128)
             a[k0:k1] = indata_fft[k0:k1]
             p = pv * np.conj(unit_phasor(npfft.ifft(a)))
-            z = sig * np.conj(p)
-            zk = z[kept]
-
-            def fit(zz):
-                c = Ginv @ (basis[:, kept] @ zz)
-                w = c @ basis[:, kept]
-                return c, 0.5 * np.mean(np.abs(w) ** 2)
-
+            zk = sig[kept] * np.conj(p[kept])
             c, power = fit(zk)
             if power <= 0:
                 continue
-            control = np.mean([
-                fit(zk * np.exp(-2j * np.pi * off / fs * t))[1]
-                for off in (37e3, -53e3)
-            ])
+            control = np.mean([fit(zk * e)[1] for e in controls])
             gain = max(0.0, 1.0 - control / power)
-            line = gain * (c @ basis) * p
+            cg = gain * c
+            line = (cg.real @ basis + 1j * (cg.imag @ basis)) * p
             sig -= line
             total += line
         return total.real

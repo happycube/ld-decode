@@ -173,3 +173,23 @@ def test_the_image_is_subtracted_only_in_its_band():
     assert np.all(band[(f <= 5.0e6) | (f >= 7.9e6)] == 0.0)
     edge = band[(f > 5.0e6) & (f < 5.4e6)]
     assert np.all(np.diff(edge) >= 0) and edge.min() >= 0 and edge.max() <= 1
+
+
+def test_a_change_of_block_geometry_is_not_fitted_with_stale_constants():
+    """The fit band, the level mask and the off-frequency control phasors
+    are kept between blocks: a block cut differently must get its own,
+    not those of the block before."""
+    rng = np.random.default_rng(5)
+    X, hilbert, fv, level, ph = _block(rng, [FL, FR])
+    demod = (fv + rng.normal(0, 3000, L)
+             + _image(level, np.angle(hilbert), ph[FR], (6000, -4000, 0)))
+
+    reused = _stub()
+    RFDecode.pal_audio_image_cancel(reused, X, hilbert, demod.copy())
+    reused.blockcut, reused.blockcut_end = 2048, 512
+    got = RFDecode.pal_audio_image_cancel(reused, X, hilbert, demod.copy())
+
+    fresh = _stub()
+    fresh.blockcut, fresh.blockcut_end = 2048, 512
+    np.testing.assert_array_equal(
+        got, RFDecode.pal_audio_image_cancel(fresh, X, hilbert, demod.copy()))
