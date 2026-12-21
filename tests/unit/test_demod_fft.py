@@ -26,13 +26,9 @@ pytestmark = [pytest.mark.unit, pytest.mark.dsp]
 # test_demod_half_rate.py.
 
 
-def _legacy_outputs(rf, signal):
-    indata_fft = npfft.fft(signal.astype(np.float32))
-    hilbert = npfft.ifft(indata_fft * rf.Filters["RFVideo"].astype(np.complex64))
-    demod = unwrap_hilbert32(hilbert, rf.freq_hz)
-    # From here the reference is exact again: the video stage is held to
-    # the double-precision answer for the demod it was given.
-    demod_fft = npfft.fft(np.clip(demod.astype(np.float64), 1500000,
+def _video_stage(rf, demod):
+    """The video filters, in double precision, on the demod they are given."""
+    demod_fft = npfft.fft(np.clip(np.asarray(demod, dtype=np.float64), 1500000,
                                   rf.freq_hz * 0.75))
 
     # FVideo05 and FVideoBurst carry their delay compensation as a phase ramp
@@ -44,10 +40,18 @@ def _legacy_outputs(rf, signal):
     ]
     if rf.system == "PAL":
         video.append(npfft.ifft(demod_fft * rf.Filters["FVideoPilot"]).real)
+    return video
+
+
+def _legacy_outputs(rf, signal):
+    indata_fft = npfft.fft(signal.astype(np.float32))
+    hilbert = npfft.ifft(indata_fft * rf.Filters["RFVideo"].astype(np.complex64))
+    demod = unwrap_hilbert32(hilbert, rf.freq_hz)
+    video = _video_stage(rf, demod)
 
     # The dropout high-pass is held to the exact double answer.
     rfhpf = npfft.ifft(npfft.fft(signal) * rf.Filters["Frfhpf"]).real
-    return demod, video, rfhpf
+    return demod, video, rfhpf, hilbert
 
 
 def _check_outputs(system):
@@ -55,7 +59,7 @@ def _check_outputs(system):
     rng = np.random.default_rng(12345)
     signal = rng.integers(0, 16384, rf.blocklen).astype(np.float64)
 
-    demod, expected_video, expected_rfhpf = _legacy_outputs(rf, signal)
+    demod, expected_video, expected_rfhpf, hilbert = _legacy_outputs(rf, signal)
     actual = rf.demodblock(data=signal)
 
     names = ["demod", "demod_05", "demod_burst"]
@@ -64,10 +68,23 @@ def _check_outputs(system):
 
     # demod_raw is the unfiltered demod, stored as it comes out of the
     # discriminator.  The rfft and the whole fft round differently in single
-    # precision, and on white noise the analytic signal passes close to zero
-    # often enough for that to show in a few samples' phase; 1e-6 relative
-    # is still eight float32 steps.
-    np.testing.assert_allclose(actual["video"]["demod_raw"], demod, rtol=1e-6)
+    # precision: each analytic sample carries an error of a few float32 steps
+    # of the block's peak amplitude, so its phase is off by about that over
+    # its own amplitude.  On white noise the analytic signal passes close to
+    # zero, and there no fixed relative tolerance holds across numpy/scipy
+    # versions (1e-6 passed with one pocketfft and failed with another).  The
+    # bound is therefore per sample: eps * peak / amplitude of the weaker of
+    # the two samples the discriminator differences, in Hz.  Measured up to
+    # 3.2 of it; eight leaves room without hiding a precision regression,
+    # which would scale every sample rather than the near-zero ones.
+    amp = np.abs(hilbert)
+    weaker = np.minimum(amp, np.roll(amp, 1))
+    weaker[0] = amp[0]
+    bound = (rf.freq_hz / (2 * np.pi) * np.finfo(np.float32).eps
+             * amp.max() / np.maximum(weaker, amp.max() * 1e-6))
+    diff = np.abs(actual["video"]["demod_raw"].astype(np.float64) - demod)
+    diff = np.minimum(diff, rf.freq_hz - diff)   # the discriminator wraps at freq_hz
+    assert np.all(diff <= 8 * bound + np.spacing(np.float32(rf.freq_hz)))
 
     # The filtered channels are computed in single precision (demodblock
     # centres the block on blanking before the cast), and stored in a
@@ -83,6 +100,10 @@ def _check_outputs(system):
     # 1.4 to 3.0 steps on this input and at half a step on a real demod, so
     # a bound of four steps fails on a precision regression instead of
     # absorbing one.
+    # The video stage is held to the double-precision answer for the demod
+    # demodblock actually produced, so that the front end's own rounding
+    # (bounded above) is not counted a second time through the filters.
+    expected_video = _video_stage(rf, actual["video"]["demod_raw"])
     for name, expected in zip(names, expected_video):
         step = np.spacing(np.float32(np.abs(expected).max()))
         np.testing.assert_allclose(actual["video"][name], expected,
