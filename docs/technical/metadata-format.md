@@ -43,7 +43,8 @@ CREATE TABLE capture (
     black_16b_ire INTEGER,
     blanking_16b_ire INTEGER,
 
-    capture_notes TEXT -- was JSON tape_format
+    capture_notes TEXT, -- was JSON tape_format
+    chroma_gain REAL
 );
 
 ------------------------------------------------------------------
@@ -206,6 +207,7 @@ Contains capture-level metadata (one record per capture/JSON file).
 | `black_16b_ire` | INTEGER | The black level IRE in a 16-bit scale |
 | `blanking_16b_ire` | INTEGER | The blanking level IRE in a 16-bit scale |
 | `capture_notes` | TEXT | Notes about the capture (was JSON `tapeFormat` field describing tape media format like VHS, Betamax, Video8). ld-decode writes `key=value` pairs joined by `; `: on PAL a pilot-burst note, then the chroma level correction's record - `chroma_correction` (`auto` or `off`, see `--no_auto_chroma`); with it on, `inverse_mtf_strength` (median and range over the written fields) and `inverse_mtf_gain_at_fsc_db`; `median_burst_ire` as written; with it on, `median_burst_ire_uncorrected` (each field's burst over the correction's gain at the subcarrier); `nominal_burst_ire`; and `chroma_gain_to_nominal`, the gain that brings the written burst to nominal |
+| `chroma_gain` | REAL | The factor to multiply the chroma by for the colour burst of the written samples to reach its nominal amplitude: the system's nominal burst level over the median of the fields' `median_burst_ire`. Near 1.0 when automatic chroma correction is active (default), or the needed gain when disabled (`--no_auto_chroma`); NULL when no field had a usable burst. Optional: files from before it was added lack the column |
 
 ### Table: pcm_audio_parameters
 
