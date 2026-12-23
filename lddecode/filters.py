@@ -321,6 +321,36 @@ def image_cancel_line(sig, total, p, x, cg):
         total[t] += lr
 
 
+@njit(cache=True, nogil=True)
+def unwrap_hilbert32(hilbert, freq_hz):
+    """unwrap_hilbert for a complex64 analytic signal, in single precision.
+
+    The discriminator is local - each output is the argument of one
+    conjugate product of neighbouring samples - so nothing accumulates and
+    float32 costs only its own rounding: the product's argument is good to
+    a few 1e-7 rad, against the ~4e-4 rad per sample of one 10-bit step of
+    PAL video at 20 MSPS (8 kHz/IRE, ~1.4 kHz per step).  The scale to Hz
+    and the wrap into [0, freq_hz) stay in float32 too, so the result never
+    widens to float64.
+    """
+    n = len(hilbert)
+    out = np.empty(n, dtype=np.float32)
+    scale = np.float32(freq_hz / tau)
+    t32 = np.float32(tau)
+    out[0] = np.float32(0.0)
+    for i in range(1, n):
+        a = hilbert[i]
+        b = hilbert[i - 1]
+        # a * conj(b), written out so it stays complex64
+        re = a.real * b.real + a.imag * b.imag
+        im = a.imag * b.real - a.real * b.imag
+        d = np.arctan2(im, re)
+        if d < 0:
+            d += t32
+        out[i] = d * scale
+    return out
+
+
 def fft_determine_slices(center, min_bandwidth, freq_hz, bins_in):
     """ returns the # of sub-bins needed to get center+/-min_bandwidth.
         The returned lowbin is the first bin (symmetrically) needed to be saved.

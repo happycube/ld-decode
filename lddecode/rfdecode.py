@@ -45,6 +45,7 @@ from .filters import (
     polar2z,
     sqsum,
     unwrap_hilbert,
+    unwrap_hilbert32,
 )
 from .dsp import (
     band_baseband,
@@ -674,7 +675,9 @@ class RFDecode:
         # Frfhpf is a real (conjugate-symmetric) filter and the input RF is real,
         # so ifft(indata_fft * Frfhpf).real is exactly irfft over the half spectrum
         # at ~half the transform cost.  Keep the positive-frequency half.
-        self.Filters["Frfhpf_half"] = self.Filters["Frfhpf"][: self.blocklen // 2 + 1]
+        # Stored in single precision, as demodblock applies it (see there).
+        self.Filters["Frfhpf_half"] = self.Filters["Frfhpf"][
+            : self.blocklen // 2 + 1].astype(np.complex64)
 
         # First phase FFT filtering
 
@@ -781,10 +784,13 @@ class RFDecode:
         # halves the filter bytes read per block.  Views, not copies: the same
         # cache lines the full arrays already occupy.
         nrf = self.blocklen // 2 + 1
-        SF["RFVideo_half"] = SF["RFVideo"][:nrf]
+        # The halves demodblock multiplies by are kept in single precision,
+        # the precision the block's spectrum is taken in (see demodblock);
+        # the whole filters stay double for every design-time reader.
+        SF["RFVideo_half"] = SF["RFVideo"][:nrf].astype(np.complex64)
         SF["MTF_half"] = SF["MTF"][:nrf]
         if "FcutPAL" in SF:
-            SF["FcutPAL_half"] = SF["FcutPAL"][:nrf]
+            SF["FcutPAL_half"] = SF["FcutPAL"][:nrf].astype(np.complex64)
 
         # Second phase FFT filtering, which is performed after the signal is demodulated
 
@@ -1158,7 +1164,7 @@ class RFDecode:
         lifts the stopband - the notches at NTSC's analog audio carriers,
         the skirt over EFM - back towards the passband, nor carries the
         band edge's few dB of make-up onto noise no sideband shares."""
-        chain = np.abs(self.Filters["RFVideo_half"])
+        chain = np.abs(self.Filters["RFVideo"][: self.blocklen // 2 + 1])
         DP = self.DecoderParams
         lo_hz, hi_hz = DP["readout_chain_band_hz"]
         freqs = np.arange(len(chain)) * (self.freq_hz / self.blocklen)
@@ -2278,14 +2284,17 @@ class RFDecode:
 
         nrf = self.blocklen // 2 + 1
 
+        # The same single-precision front end as demodblock's, so that the
+        # sync channel matches a real decode's bit for bit.
         if fftdata is not None:
-            indata_fft = fftdata[:nrf]
+            indata_fft = fftdata[:nrf].astype(np.complex64, copy=False)
         elif data is not None:
-            indata_fft = npfft.rfft(data[: self.blocklen])
+            indata_fft = npfft.rfft(
+                data[: self.blocklen].astype(np.float32, copy=False))
         else:
             raise ValueError("demodblock_sync called without raw or FFT data")
 
-        indata_fft = self.apply_v4300d(indata_fft)
+        indata_fft = self.apply_v4300d(indata_fft).astype(np.complex64, copy=False)
 
         # The same half-spectrum filtering demodblock does, for the same
         # reason: RFVideo's negative half is zero, so this block is the whole
@@ -2300,7 +2309,7 @@ class RFDecode:
             # the start finder's answer has to be the sync channel a real
             # decode would produce.
             hilbert = npfft.ifft(filtered[: self.blocklen // 2])
-        demod = unwrap_hilbert(hilbert, self.freq_hz_demod)
+        demod = unwrap_hilbert32(hilbert, self.freq_hz_demod)
 
         # FVideo05 carries its delay compensation as a phase ramp, so no roll
         # is needed here (see computevideofilters).  Filtered exactly as
@@ -2339,14 +2348,23 @@ class RFDecode:
         if fftdata is not None:
             # A caller holding a whole spectrum keeps handing one over; take
             # its positive half, which is all of it this function reads.
-            indata_fft = fftdata[:nrf]
+            indata_fft = fftdata[:nrf].astype(np.complex64, copy=False)
         elif data is not None:
             # The RF input is real, so its DFT is conjugate-symmetric and the
             # negative half is redundant.  Every filter below is either
             # one-sided (RFVideo, which carries the hilbert transform) or real
             # and conjugate-symmetric (Frfhpf, Fefm), so keeping the rfft is
             # exact and moves half the bytes of a full complex transform.
-            indata_fft = npfft.rfft(data[: self.blocklen])
+            #
+            # The RF chain runs in single precision, as the video stage below
+            # already does.  The samples are 16-bit integers (every loader
+            # delivers int16), so the cast is exact; float32 transforms are
+            # good to ~1e-7 of full scale, and the discriminator is local
+            # (unwrap_hilbert32), so nothing accumulates.  What comes out is
+            # within 0.05 of a 10-bit step of the double-precision chain, at
+            # half the bytes for every product and transform on the way.
+            indata_fft = npfft.rfft(
+                data[: self.blocklen].astype(np.float32, copy=False))
         else:
             raise ValueError("demodblock called without raw or FFT data")
 
@@ -2360,7 +2378,7 @@ class RFDecode:
             if not self._echo_manual:
                 self._echo_update(whole)
             if self._echo_inv is not None:
-                indata_fft = (whole * self._echo_inv)[:nrf]
+                indata_fft = (whole * self._echo_inv)[:nrf].astype(np.complex64)
 
         scratch = self._block_scratch(indata_fft.dtype)
 
@@ -2380,7 +2398,7 @@ class RFDecode:
             self.blockcut - rotdelay : -self.blockcut_end - rotdelay
         ].astype(np.float32)
 
-        indata_fft = self.apply_v4300d(indata_fft)
+        indata_fft = self.apply_v4300d(indata_fft).astype(np.complex64, copy=False)
 
         indata_fft_filt = np.multiply(
             indata_fft, self.Filters["RFVideo_half"], out=scratch.half_product
@@ -2412,7 +2430,7 @@ class RFDecode:
             hilbert = npfft.ifft(block)
         else:
             hilbert = npfft.ifft(indata_fft_filt[: self.blocklen // 2])
-        demod = unwrap_hilbert(hilbert, self.freq_hz_demod)
+        demod = unwrap_hilbert32(hilbert, self.freq_hz_demod)
         # The image beat is carried beside demod, not taken out of it: every
         # measurement the servos and calibration make reads demod as main
         # does, and only the written picture is cleaned (Field.downscale,

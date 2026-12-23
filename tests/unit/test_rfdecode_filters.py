@@ -186,9 +186,12 @@ def test_the_rf_path_is_analytic(rf):
 @parametrize_system
 def test_the_dropout_high_pass_half_spectrum_matches_the_full_one(rf):
     """demodblock uses the half spectrum to halve the transform cost; it has
-    to be the same filter, or dropout detection quietly changes."""
+    to be the same filter, or dropout detection quietly changes.  It is
+    stored in single precision, the precision the block's spectrum is in."""
+    half = rf.Filters["Frfhpf_half"]
+    assert half.dtype == np.complex64
     assert np.array_equal(
-        rf.Filters["Frfhpf_half"], rf.Filters["Frfhpf"][: rf.blocklen // 2 + 1]
+        half, rf.Filters["Frfhpf"][: rf.blocklen // 2 + 1].astype(np.complex64)
     )
 
 
