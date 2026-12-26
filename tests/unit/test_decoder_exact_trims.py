@@ -16,6 +16,7 @@ import types
 import pytest
 
 from lddecode import utils_logging as logs
+from lddecode import vits_eq
 from lddecode.decoder import LDdecode
 
 pytestmark = [pytest.mark.unit, pytest.mark.decode, pytest.mark.parallel]
@@ -343,3 +344,87 @@ def test_the_warm_up_waits_for_the_2t_servo_to_settle():
              "initphase": False}
     LDdecode._calibration_warmup(it, start)
     assert it.decoded == settled_after
+
+
+# --- the write-side VITS EQ (--pal_vits_eq) at the end of the pass --------
+
+
+def vitseq_warmup_stub(restart_at=None, decides=True, eq=True):
+    """A full pass with --pal_vits_eq whose EQ pools a reading per field and
+    makes its first fit at vits_eq.MIN_FIELDS; restart_at empties the pool
+    on that field, as a decode filter that settles late in the pass does.
+    it.others counts the fields the other loops were fed."""
+    it = warmup_stub(False)
+    it.warmup_min_fields = 20
+    it.pal_vits_eq = eq
+    it._vitseq_samples = []
+    it._vitseq_decided = False
+    it.others = 0
+    calls = []
+
+    def check(field):
+        calls.append(field)
+        if restart_at and len(calls) == restart_at:
+            it._vitseq_samples.clear()
+        it._vitseq_samples.append(len(calls))
+        if decides and len(it._vitseq_samples) >= vits_eq.MIN_FIELDS:
+            it._vitseq_decided = True
+
+    def dg(field):
+        it.others += 1
+
+    it.checkVitsEQ = check
+    it.checkChromaDG = dg
+    it._vitseq_warmup = lambda *a: LDdecode._vitseq_warmup(it, *a)
+    it.fieldstack = [None]
+    plain = it.decodefield
+    it.fed_from = []
+
+    def decodefield(pos, mtf_level, prev, initphase, **kw):
+        if it.pal_vits_eq and kw:
+            it.fed_from.append(pos)
+        return plain(pos, mtf_level, prev, initphase)
+
+    it.decodefield = decodefield
+    return it
+
+
+START = {"f": None, "start": 1000.0, "offset": FIELD_LEN, "initphase": False}
+
+
+def test_the_pass_finishes_the_vits_eqs_first_fit_after_a_late_restart():
+    """North DS1 49662: the inverse-MTF strength settled late in the pass,
+    the EQ's pool restarted, and its first fit came 4 fields into the
+    written output, so frames 0-1 went out with the decoder's ring."""
+    it = vitseq_warmup_stub(restart_at=12)
+    LDdecode._calibration_warmup(it, dict(START, f=stub_field()))
+    assert it._vitseq_decided
+    assert len(it._vitseq_samples) == vits_eq.MIN_FIELDS
+    # fed from the first written field on, once; the commit pools those
+    # fields again, so the refit count starts that many fields back
+    assert it.fed_from == [START["start"]]
+    fed = it.decoded - 20
+    assert fed > 0 and it._vitseq_since_fit == -fed
+
+
+def test_the_fields_decoded_for_the_vits_eq_reach_no_other_loop():
+    """So every other decision is the one the pass made without them."""
+    off = vitseq_warmup_stub(restart_at=12, eq=False)
+    LDdecode._calibration_warmup(off, dict(START, f=stub_field()))
+    on = vitseq_warmup_stub(restart_at=12)
+    LDdecode._calibration_warmup(on, dict(START, f=stub_field()))
+    assert on.decoded > off.decoded == 20
+    assert on.others == off.others
+    assert on._deemp_burst_samples == off._deemp_burst_samples
+
+
+def test_the_pass_does_not_wait_for_a_vits_eq_already_decided():
+    it = vitseq_warmup_stub()
+    LDdecode._calibration_warmup(it, dict(START, f=stub_field()))
+    assert it._vitseq_decided and it.decoded == 20
+
+
+def test_the_wait_for_the_vits_eq_is_bounded():
+    it = vitseq_warmup_stub(decides=False)
+    LDdecode._calibration_warmup(it, dict(START, f=stub_field()))
+    assert it.decoded == 20 + vits_eq.MIN_FIELDS
