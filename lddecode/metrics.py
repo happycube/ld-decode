@@ -1,5 +1,7 @@
 """VITS metrics computation and partial NTSC comb filter for ld-decode."""
 
+from collections.abc import Iterable
+
 import numpy as np
 
 from .filters import inrange
@@ -378,6 +380,35 @@ def pilot_sideband_ratio(rf, f):
 #: Burst levels at or below this are no reading (a field with no burst,
 #: or one lost to dropouts) - the floor checkAutoDeemp already uses.
 MIN_USABLE_BURST_IRE = 5.0
+
+
+def chroma_gain_to_nominal(
+    burst_levels: Iterable[float | None], nominal: float
+) -> float | None:
+    """Gain that brings the colour burst of the written samples to its nominal level.
+
+    Parameters
+    ----------
+    burst_levels : iterable of float or None
+        Per-field median burst amplitudes in IRE (a field's ``medianBurstIRE``).
+    nominal : float
+        The video system's nominal burst amplitude in IRE.
+
+    Returns
+    -------
+    float or None
+        ``nominal`` over the median of the usable levels, so multiplying chroma
+        by it puts the burst at nominal (1.0 when the samples already carry it).
+        Levels that are None, non-finite, or at or below ``MIN_USABLE_BURST_IRE``
+        are ignored. Returns None when no field has a usable level.
+    """
+    levels = np.asarray(
+        [x for x in burst_levels if x is not None], dtype=np.float64
+    )
+    levels = levels[np.isfinite(levels) & (levels > MIN_USABLE_BURST_IRE)]
+    if levels.size == 0:
+        return None
+    return float(nominal / np.median(levels))
 
 
 def chroma_correction_note(record, nominal_ire, db_per_unit_at_fsc, auto):

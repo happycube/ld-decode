@@ -35,6 +35,7 @@ from .fileio import ldf_pipe
 from .filters import inrange
 from .metrics import (
     chroma_correction_note,
+    chroma_gain_to_nominal,
     detect_levels,
     ITS_WHITE_NOMINAL_IRE,
     measure_its_2t_ratio,
@@ -895,6 +896,15 @@ class LDdecode:
                 "(0H falls where the disc's SC/H puts it)")
         return "; ".join(notes) or None
 
+    def _chroma_gain(self):
+        """Gain the chroma needs for the written burst to reach its nominal
+        level, over every written field's medianBurstIRE (None before any
+        usable one)."""
+        return chroma_gain_to_nominal(
+            (burst for burst, _ in self._chroma_record),
+            self.rf.SysParams["burst_ire"],
+        )
+
     def _capture_notes(self, notes):
         """`notes` with the chroma correction's record appended."""
         chroma = chroma_correction_note(
@@ -1090,7 +1100,8 @@ class LDdecode:
                 white_16b_ire INTEGER,
                 black_16b_ire INTEGER,
                 blanking_16b_ire INTEGER,
-                capture_notes TEXT
+                capture_notes TEXT,
+                chroma_gain REAL
             );
 
             CREATE TABLE pcm_audio_parameters (
@@ -4786,8 +4797,8 @@ class LDdecode:
                 colour_burst_start, colour_burst_end,
                 white_16b_ire, black_16b_ire, blanking_16b_ire,
                 is_mapped, is_subcarrier_locked, is_widescreen,
-                capture_notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                capture_notes, chroma_gain
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(capture_id) DO UPDATE SET
                 system=excluded.system, decoder=excluded.decoder,
                 git_branch=excluded.git_branch, git_commit=excluded.git_commit,
@@ -4804,10 +4815,14 @@ class LDdecode:
                 is_mapped=excluded.is_mapped,
                 is_subcarrier_locked=excluded.is_subcarrier_locked,
                 is_widescreen=excluded.is_widescreen,
-                capture_notes=excluded.capture_notes
+                capture_notes=excluded.capture_notes,
+                chroma_gain=excluded.chroma_gain
         """, (self.capture_id,) + video_values
-            + (self._capture_notes(
-                self._cvbs_capture_notes(self.rf.system, {})),))
+            + (
+                self._capture_notes(
+                    self._cvbs_capture_notes(self.rf.system, {})),
+                self._chroma_gain(),
+            ))
 
         if not self.capture_id:
             self.capture_id = cursor.lastrowid

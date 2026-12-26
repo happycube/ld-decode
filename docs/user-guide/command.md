@@ -6,7 +6,7 @@ ld-decode's execution is largely controlled by a number of command line switches
 ld-decode [-h] [--start file-location] [--length frames] [--seek frame] [--PAL] [--NTSC] [--NTSCJ] [-m mtf]
                  [--MTF_offset mtf_offset] [--noAGC] [--noDOD] [--noEFM] [--preEFM] [--tbc_efm] [--efm_demod {pll,timing}] [--efm_conf {auto,on,off}] [--efm_eq_taps N] [--disable_analog_audio] [--AC3]
                  [--start_fileloc start_fileloc] [--ignoreleadout] [--verboseVITS] [--RF_TBC] [--lowband]
-                 [--NTSC_color_notch_filter] [--audio_carrier_cancel] [--V4300D_notch_filter] [--V4300D_coherent_subtract] [--V4300D_no_defer]
+                 [--NTSC_color_notch_filter] [--audio_carrier_cancel] [--pal_audio_image_cancel] [--V4300D_notch_filter] [--V4300D_coherent_subtract] [--V4300D_no_defer]
                  [--deemp_low deemp_low] [--deemp_high deemp_high]
                  [--deemp_strength deemp_str] [--no_auto_chroma] [--vits_white_level] [--no_mtf_servo] [--calibration_frames frames] [-t threads] [-f FREQ] [--analog_audio_frequency AFREQ]
                  [--video_bpf_low FREQ] [--video_bpf_high FREQ] [--video_lpf FREQ] [--video_lpf_order VLPF_ORDER]
@@ -289,6 +289,22 @@ its satellites). Kept so existing command lines continue to work.
 #### `--V4300D_no_defer`
 Obsolete; accepted for compatibility and ignored. The spur filter no
 longer defers until sync acquisition and never forces a serial decode.
+
+#### `--pal_audio_image_cancel`
+Remove from the written PAL picture the fine beat at 5.7–7.2 MHz (`fv - fa`)
+caused by the analog audio carriers' mirror images about the video FM carrier
+(`2fv - fa`, 13.1–14.4 MHz RF). The beat is fitted per block to each audio
+carrier's phase as a cubic in the low-passed video level, scaled by an
+off-frequency Wiener gain, and subtracted only within its band (5.0–7.9 MHz
+with raised-cosine edges) on the written `.tbc` and `.cvbs` output. Decoder
+servos, calibration, and metrics still read the uncancelled signal.
+- **Default:** Disabled
+- **Note:** PAL only (ignored on NTSC; no-op on discs without analog audio)
+
+**Example:**
+```bash
+ld-decode --PAL --pal_audio_image_cancel input.ldf output
+```
 
 ### Deemphasis Options
 
