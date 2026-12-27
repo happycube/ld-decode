@@ -336,12 +336,13 @@ def test_detect_levels_undoes_wow_before_medianing(rf):
     """A line 1% long was played 1% slow, so its demodulated frequencies are
     1% low; the measurement divides that back out before pooling lines."""
     field = levels_field(rf, linelen=rf.linelen * 1.01)
-    sync_hz, ire0_hz, _ = detect_levels(rf, field, 200)
+    sync_hz, ire0_hz, ire100_hz = detect_levels(rf, field, 200)
 
     assert sync_hz == pytest.approx(
         rf.iretohz(rf.DecoderParams["vsync_ire"]) * 1.01, rel=1e-6
     )
     assert ire0_hz == pytest.approx(rf.iretohz(0.0) * 1.01, rel=1e-6)
+    assert ire100_hz == pytest.approx(rf.iretohz(100.0) * 1.01, rel=1e-6)
 
 
 @parametrize_system
@@ -349,17 +350,19 @@ def test_lines_too_far_from_the_nominal_length_are_not_measured(rf):
     """Beyond +/-2% the line loc is more likely wrong than the disc slow, and
     the wow correction would inject a bogus level."""
     field = levels_field(rf, linelen=rf.linelen * 1.10)
-    sync_hz, ire0_hz, _ = detect_levels(rf, field, 200)
+    sync_hz, ire0_hz, ire100_hz = detect_levels(rf, field, 200)
 
     assert sync_hz == rf.iretohz(rf.DecoderParams["vsync_ire"])
     assert ire0_hz == rf.iretohz(0.0)
+    assert ire100_hz is None
 
 
 @parametrize_system
-def test_a_white_bar_outside_spec_falls_back_to_the_nominal_level(rf):
+def test_a_white_bar_outside_spec_is_no_measurement(rf):
     """The VITS white bar is only usable if it reads near 100 IRE; a disc
-    without one (or a field that lost it) must not drag the reference down."""
+    without one (or a field that lost it) must not drag the reference down,
+    and the caller has to know that nothing was measured."""
     field = levels_field(rf, white_ire=60.0)
     _, _, ire100_hz = detect_levels(rf, field, 200)
 
-    assert ire100_hz == rf.iretohz(100.0)
+    assert ire100_hz is None

@@ -839,6 +839,8 @@ class LDdecode:
         # then discards what was decoded ahead (see _adopt_from_next_field)
         self._discard_ahead = False
         self._agc_adjusted_last = False
+        # Whether the AGC has had a white area to measure the gain from.
+        self._agc_white_measured = False
 
         # Tolerant parameter mode (default): a speculative field decoded
         # under an MTF level within MTF_SPECULATION_TOLERANCE of the
@@ -3618,8 +3620,19 @@ class LDdecode:
 
         acceptable_diff = 2 if self.fields_written else 0.5
 
-        if max((ire0_diff, sync_ire_diff)) > acceptable_diff:
-            hz_ire = (ire100_hz - ire0_hz) / 100
+        # Without a white area the gain in force stands.  Sync and 0 IRE
+        # cannot tell that it is wrong - vsync_ire is derived with it - so
+        # the first white area measured is also held against it, to 2%:
+        # one field's white is not good for more.
+        hz_ire = self.rf.DecoderParams["hz_ire"]
+        gain_wrong = False
+        if ire100_hz is not None:
+            measured_hz_ire = (ire100_hz - ire0_hz) / 100
+            if not self._agc_white_measured:
+                gain_wrong = nb_abs(measured_hz_ire / hz_ire - 1) > 0.02
+            hz_ire = measured_hz_ire
+
+        if max((ire0_diff, sync_ire_diff)) > acceptable_diff or gain_wrong:
             vsync_ire = (sync_hz - ire0_hz) / hz_ire
 
             if vsync_ire > -20:
@@ -3633,7 +3646,10 @@ class LDdecode:
                 # Note that vsync_ire is a negative number, so (sync_hz - ire0_hz) is correct
                 self.rf.DecoderParams["hz_ire"] = hz_ire
                 self.rf.DecoderParams["vsync_ire"] = vsync_ire
+                self._agc_white_measured |= ire100_hz is not None
                 return True
+        else:
+            self._agc_white_measured |= ire100_hz is not None
 
         return redo
 
