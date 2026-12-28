@@ -54,7 +54,7 @@ def init_logging(outfile_name, columns=80):
         except (OSError, FileNotFoundError):
             pass
 
-        logger_file = logging.FileHandler(outfile_name)
+        logger_file = logging.FileHandler(outfile_name, encoding="utf-8")
         logger_file.setLevel(logging.DEBUG)
 
         logger_fileformatter = logging.Formatter(
