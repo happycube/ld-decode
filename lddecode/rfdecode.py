@@ -39,6 +39,8 @@ from .filters import (
     fft_do_slice_half,
     filtfft,
     gen_bpf_supergauss,
+    efm_image_line,
+    efm_image_project,
     image_cancel_line,
     image_cancel_moments,
     image_cancel_project,
@@ -114,6 +116,32 @@ class _BlockScratch:
         # The video output stack: one filtered spectrum per channel.
         self.video_stack = np.empty((channels, ndemod), dtype=np.complex64)
 
+
+def image_fit_signals(demod, b0, b1, low, start, stop, SP):
+    """What the PAL image cancellers fit and what their fit follows: the
+    demod's analytic signal in rfft bins b0..b1, and the video level (demod
+    through the rfft-bin mask low) mapped onto -1..1 over the block's kept
+    samples [start, stop)."""
+    L = len(demod)
+    dspec = npfft.rfft(demod)
+    sb = np.zeros(L, dtype=np.complex64)
+    sb[b0:b1] = 2 * dspec[b0:b1]
+    sig = npfft.ifft(sb)
+    level = npfft.irfft(dspec * low, L)
+    level -= SP["ire0"]
+    level /= 100 * SP["hz_ire"]
+    kept = slice(start, stop)
+    # The polynomial is only known over the levels the block visits:
+    # held at its ends beyond them, so a level the block barely holds
+    # (a white pulse in a dark block) cannot extrapolate it.
+    # Mapped onto -1..1 (or a 10 IRE span about a flat block's level),
+    # and solved by pseudo-inverse, so a block of one level (black, a
+    # still caption) degrades to a constant fit rather than an
+    # ill-conditioned one.
+    lo_lv, hi_lv = np.percentile(level[kept], (1, 99))
+    x = ((np.clip(level, lo_lv, hi_lv) - 0.5 * (lo_lv + hi_lv)) / max(
+        0.5 * (hi_lv - lo_lv), 0.05)).astype(np.float32)
+    return sig, x
 
 
 class RFDecode:
@@ -2215,24 +2243,7 @@ class RFDecode:
         # and float32 holds it to ~1e-4 of a step.
         # The demod's analytic signal in the fit band (its positive bins,
         # doubled), and the level.
-        dspec = npfft.rfft(demod)
-        sb = np.zeros(L, dtype=np.complex64)
-        sb[b0:b1] = 2 * dspec[b0:b1]
-        sig = npfft.ifft(sb)
-        level = npfft.irfft(dspec * low, L)
-        level -= SP["ire0"]
-        level /= 100 * SP["hz_ire"]
-        kept = slice(start, stop)
-        # The polynomial is only known over the levels the block visits:
-        # held at its ends beyond them, so a level the block barely holds
-        # (a white pulse in a dark block) cannot extrapolate it.
-        # Mapped onto -1..1 (or a 10 IRE span about a flat block's level),
-        # and solved by pseudo-inverse, so a block of one level (black, a
-        # still caption) degrades to a constant fit rather than an
-        # ill-conditioned one.
-        lo_lv, hi_lv = np.percentile(level[kept], (1, 99))
-        x = ((np.clip(level, lo_lv, hi_lv) - 0.5 * (lo_lv + hi_lv)) / max(
-            0.5 * (hi_lv - lo_lv), 0.05)).astype(np.float32)
+        sig, x = image_fit_signals(demod, b0, b1, low, start, stop, SP)
 
         pv = unit_phasor(hilbert).astype(np.complex64, copy=False)
 
@@ -2273,6 +2284,96 @@ class RFDecode:
             gain = max(0.0, 1.0 - control / pw)
             image_cancel_line(sig, total, p, x, gain * c)
         return total
+
+    #: RF band the EFM's image is modelled from: the whole digital signal
+    #: (T3 is 0.72 MHz; its spectrum runs on to about 2 MHz), raised-cosine
+    #: edges IMAGE_EFM_EDGE_HZ wide inside it.  Its top stays under the
+    #: video's lower sidebands.
+    IMAGE_EFM_RF_HZ = (60e3, 2.2e6)
+    IMAGE_EFM_EDGE_HZ = 60e3
+    #: Band of the demod the image is fitted in: all of IMAGE_BAND_HZ.
+    IMAGE_EFM_FIT_HZ = (5.0e6, 7.9e6)
+    #: Spacing of the three taps that shape it, s.
+    IMAGE_EFM_TAP_S = 200e-9
+    #: Samples further out than this many times the fit band's median are
+    #: dropouts and are left out of the fit.
+    IMAGE_EFM_OUTLIER = 6.0
+    #: The fit has to explain this many times what it explains off
+    #: frequency, or the block is taken to carry no EFM.
+    IMAGE_EFM_MIN_RATIO = 4.0
+
+    def pal_efm_image_cancel(self, indata_fft, hilbert, demod):
+        """The EFM's image beat in demod, on demod's lattice, or None when
+        the block shows none.  The digital-sound counterpart of
+        pal_audio_image_cancel, for a block without analog carriers.
+
+        On a PAL disc the EFM takes the place of the analog audio carriers,
+        summed and hard-limited with the video carrier fv in the same way,
+        so it too is mirrored about fv: the RF holds 2 fv - f for every f in
+        the EFM's band, and the demod a copy of it at fv - f, 5 to 7.8 MHz.
+        It is a wideband texture rather than a line, and it is the disc's
+        own, so averaging captures of a disc does not reduce it.
+
+        The model is pal_audio_image_cancel's with the EFM's waveform in
+        place of a carrier's phase: Re(sum_k w_k(level) p(t - d_k)),
+        p = exp(j phi_v) conj(E), E the analytic signal of the RF in the
+        EFM's band.  Three taps d_k shape its response across the band and
+        each weight is quadratic in the video level.  The Wiener gain is
+        measured the same way too, by the same fit off frequency.
+        """
+        SP = self.SysParams
+        bl = self.blocklen
+        L = len(hilbert)
+        fs = self.freq_hz * L / bl
+        fpb = self.freq_hz / bl
+        start = -(-self.blockcut * L // bl)
+        stop = (bl - self.blockcut_end) * L // bl
+
+        key = (L, fs, start, stop)
+        cache = getattr(self, "_efm_image_cache", None)
+        if cache is None or cache[0] != key:
+            fr = np.fft.rfftfreq(L, 1.0 / fs)
+            lo_hz, hi_hz = self.IMAGE_EFM_FIT_HZ
+            bins = np.nonzero((fr >= lo_hz) & (fr <= hi_hz))[0]
+            low = (fr < self.IMAGE_CANCEL_LEVEL_HZ).astype(np.float32)
+            t = np.arange(stop - start)
+            rotations = [np.exp(-2j * np.pi * off / fs * t).astype(np.complex64)
+                         for off in (137e3, -153e3)]
+            k0, k1 = (int(round(f / fpb)) for f in self.IMAGE_EFM_RF_HZ)
+            edge = np.arange(k1 - k0) * fpb / self.IMAGE_EFM_EDGE_HZ
+            edge = np.clip(np.minimum(edge, edge[::-1]), 0.0, 1.0)
+            shape = (0.5 - 0.5 * np.cos(np.pi * edge)).astype(np.float32)
+            cache = (key, bins[0], bins[-1] + 1, low, rotations, k0, k1, shape)
+            self._efm_image_cache = cache
+        _, b0, b1, low, (e1, e2), k0, k1, shape = cache
+
+        band = np.zeros(L, dtype=np.complex64)
+        band[k0:k1] = indata_fft[k0:k1] * shape
+        efm = npfft.ifft(band)
+        rms = float(np.sqrt(np.mean(np.abs(efm) ** 2)))
+        if rms == 0:
+            return None
+        efm /= rms
+
+        sig, x = image_fit_signals(demod, b0, b1, low, start, stop, SP)
+        limit2 = (self.IMAGE_EFM_OUTLIER * float(
+            np.median(np.abs(sig[start:stop:8])))) ** 2
+        pv = unit_phasor(hilbert).astype(np.complex64, copy=False)
+        lag = max(1, int(round(self.IMAGE_EFM_TAP_S * fs)))
+        y, G = efm_image_project(sig, pv, efm, lag, x, start, stop, limit2,
+                                 e1, e2)
+        Ginv = np.linalg.pinv(G, rcond=1e-9, hermitian=True)
+
+        def power(p):
+            # what the fit onto projections p explains of sig
+            return max(0.0, float(np.real(np.conj(p) @ (Ginv @ p))))
+
+        explained = power(y[0])
+        control = 0.5 * (power(y[1]) + power(y[2]))
+        if explained <= self.IMAGE_EFM_MIN_RATIO * control:
+            return None
+        gain = 1.0 - control / explained
+        return efm_image_line(pv, efm, lag, x, gain * (Ginv @ y[0]))
 
     def demodblock_sync(self, data=None, fftdata=None, cut=False):
         """Demodulate only the 0.5 MHz path used for vertical-sync detection.
@@ -2437,9 +2538,15 @@ class RFDecode:
         # Field.downscale_cvbs).  Taken out here, the 2T servo's scatter
         # gate sees less 6-6.5 MHz noise on the ITS line and engages on
         # discs where it otherwise holds.
-        image_cancel = self.PALAudioImageCancel and self.SysParams["analog_audio"]
-        image = (self.pal_audio_image_cancel(indata_fft, hilbert, demod)
-                 if image_cancel else None)
+        # A PAL disc carries analog sound or EFM, not both at once, and may
+        # change over part-way: each block takes whichever it holds.
+        image_cancel = self.PALAudioImageCancel
+        image = None
+        if image_cancel:
+            if self.SysParams["analog_audio"]:
+                image = self.pal_audio_image_cancel(indata_fft, hilbert, demod)
+            if image is None:
+                image = self.pal_efm_image_cancel(indata_fft, hilbert, demod)
 
         # use a clipped demod for video output processing to reduce speckling impact.
         # demod is real and these video outputs are real, so the half-spectrum

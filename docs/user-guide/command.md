@@ -291,15 +291,25 @@ Obsolete; accepted for compatibility and ignored. The spur filter no
 longer defers until sync acquisition and never forces a serial decode.
 
 #### `--pal_audio_image_cancel`
-Remove from the written PAL picture the fine beat at 5.7–7.2 MHz (`fv - fa`)
-caused by the analog audio carriers' mirror images about the video FM carrier
+Remove from the written PAL picture the fine texture the disc's sound leaves
+at the top of the video band.
+
+On analog sound this is a beat at 5.7–7.2 MHz (`fv - fa`) caused by the analog audio carriers' mirror images about the video FM carrier
 (`2fv - fa`, 13.1–14.4 MHz RF). The beat is fitted per block to each audio
-carrier's phase as a cubic in the low-passed video level, scaled by an
-off-frequency Wiener gain, and subtracted only within its band (5.0–7.9 MHz
-with raised-cosine edges) on the written `.tbc` and `.cvbs` output. Decoder
-servos, calibration, and metrics still read the uncancelled signal.
+carrier's phase as a cubic in the low-passed video level.
+
+Where a disc carries EFM (digital sound or data) in place of the analog
+carriers, the EFM's whole band is mirrored about the video carrier in the same
+way, and shows as a noise-like texture at 5–7.9 MHz that is the same on every
+capture of the disc, so stacking captures does not reduce it. It is fitted per
+block to the EFM's own waveform in the RF. A disc that changes between analog
+sound and EFM part-way, as LV-ROM discs do, is followed block by block.
+
+Either estimate is scaled by an off-frequency Wiener gain and subtracted only
+within its band (5.0–7.9 MHz with raised-cosine edges) on the written `.tbc`
+and `.cvbs` output. Decoder servos, calibration, and metrics still read the uncancelled signal.
 - **Default:** Disabled
-- **Note:** PAL only (ignored on NTSC; no-op on discs without analog audio)
+- **Note:** PAL only (ignored on NTSC; no-op where the disc carries neither analog audio nor EFM)
 
 **Example:**
 ```bash

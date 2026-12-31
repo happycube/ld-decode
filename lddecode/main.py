@@ -389,9 +389,12 @@ def build_parser():
         dest="pal_audio_image_cancel",
         action="store_true",
         default=False,
-        help="Remove from the written PAL picture the beat the analog audio "
-        "carriers' images (2fv - fa, 13-14.4 MHz RF) put in the video at "
-        "fv - fa (5.7-7.2 MHz), fitted per block to the carriers' phase.  "
+        help="Remove from the written PAL picture the beat the sound's "
+        "image about the video carrier puts in the top of the video band: "
+        "the analog audio carriers' (2fv - fa, 13-14.4 MHz RF) at fv - fa "
+        "(5.7-7.2 MHz), or where the disc carries EFM instead, the EFM's "
+        "(5-7.9 MHz), fitted per block to the carriers' phase or the EFM's "
+        "waveform.  "
         "Decoder servos and metrics still read the uncancelled signal.  "
         "PAL only.",
     )

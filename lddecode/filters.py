@@ -321,6 +321,138 @@ def image_cancel_line(sig, total, p, x, cg):
         total[t] += lr
 
 
+@njit(cache=True, nogil=True, fastmath=True)
+def efm_image_project(sig, pv, efm, lag, x, start, stop, limit2, e1, e2):
+    """One pass of the PAL EFM image canceller's fit.
+
+    The basis is q[k, m][t] = pv[t] * conj(efm[t - d_k]) * x[t]**m, d_k in
+    (-lag, 0, lag) and m = 0..2: the EFM's image about the video carrier
+    pv (unit phasor), through a three-tap filter whose taps follow the video
+    level x.  Over the kept samples [start, stop) whose |sig|**2 is at most
+    limit2 (a dropout's burst would otherwise steer the whole block's fit)
+    it accumulates the projections of sig, and of sig turned by the
+    off-frequency control rotations e1 and e2, onto that basis, and the
+    basis' Gram matrix.  Returns y[3, 9] and G[9, 9], index 3 * k + m.
+
+    |pv| = 1, so the Gram matrix is the EFM's own covariance between taps
+    weighted by x**(m + n), and is the same for the controls.  Real
+    arithmetic on float32 views, as image_cancel_project.
+    """
+    L = len(sig)
+    sr = sig.view(np.float32)
+    vr = pv.view(np.float32)
+    er = efm.view(np.float32)
+    r1 = e1.view(np.float32)
+    r2 = e2.view(np.float32)
+    n = stop - start
+    # u = sig * conj(pv), and its two controls, with the outliers zeroed.
+    u = np.zeros((6, n), dtype=np.float32)
+    keep = np.zeros(n, dtype=np.float32)
+    for j in range(n):
+        t = start + j
+        a, b = sr[2 * t], sr[2 * t + 1]
+        ok = np.float32(1.0) if a * a + b * b <= limit2 else np.float32(0.0)
+        keep[j] = ok
+        c, d = vr[2 * t], vr[2 * t + 1]
+        re = (a * c + b * d) * ok
+        im = (b * c - a * d) * ok
+        u[0, j], u[1, j] = re, im
+        c, d = r1[2 * j], r1[2 * j + 1]
+        u[2, j], u[3, j] = re * c - im * d, re * d + im * c
+        c, d = r2[2 * j], r2[2 * j + 1]
+        u[4, j], u[5, j] = re * c - im * d, re * d + im * c
+    # The taps, wrapped at the block's ends as the transform they came from.
+    f = np.empty((6, n), dtype=np.float32)
+    for k in range(3):
+        for j in range(n):
+            i = start + j - (k - 1) * lag
+            if i < 0:
+                i += L
+            elif i >= L:
+                i -= L
+            f[2 * k, j] = er[2 * i]
+            f[2 * k + 1, j] = er[2 * i + 1]
+    y = np.empty((3, 9), dtype=np.complex128)
+    G = np.empty((9, 9), dtype=np.complex128)
+    xk = x[start:stop]
+    for c in range(3):
+        ur, ui = u[2 * c], u[2 * c + 1]
+        for k in range(3):
+            fr, fi = f[2 * k], f[2 * k + 1]
+            s0r = s0i = s1r = s1i = s2r = s2i = 0.0
+            for j in range(n):
+                xt = xk[j]
+                re = ur[j] * fr[j] - ui[j] * fi[j]
+                im = ur[j] * fi[j] + ui[j] * fr[j]
+                s0r += re
+                s0i += im
+                re *= xt
+                im *= xt
+                s1r += re
+                s1i += im
+                s2r += re * xt
+                s2i += im * xt
+            y[c, 3 * k] = complex(s0r, s0i)
+            y[c, 3 * k + 1] = complex(s1r, s1i)
+            y[c, 3 * k + 2] = complex(s2r, s2i)
+    m = np.empty(5, dtype=np.complex128)
+    for k in range(3):
+        for h in range(k, 3):
+            ar, ai, br, bi = f[2 * k], f[2 * k + 1], f[2 * h], f[2 * h + 1]
+            s0r = s0i = s1r = s1i = s2r = s2i = 0.0
+            s3r = s3i = s4r = s4i = 0.0
+            for j in range(n):
+                xt = xk[j]
+                x2 = xt * xt
+                re = (ar[j] * br[j] + ai[j] * bi[j]) * keep[j]
+                im = (ai[j] * br[j] - ar[j] * bi[j]) * keep[j]
+                s0r += re
+                s0i += im
+                s1r += re * xt
+                s1i += im * xt
+                s2r += re * x2
+                s2i += im * x2
+                s3r += re * xt * x2
+                s3i += im * xt * x2
+                s4r += re * x2 * x2
+                s4i += im * x2 * x2
+            m[0], m[1], m[2] = complex(s0r, s0i), complex(s1r, s1i), complex(s2r, s2i)
+            m[3], m[4] = complex(s3r, s3i), complex(s4r, s4i)
+            for a_ in range(3):
+                for b_ in range(3):
+                    G[3 * k + a_, 3 * h + b_] = m[a_ + b_]
+                    G[3 * h + b_, 3 * k + a_] = np.conj(m[a_ + b_])
+    return y, G
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def efm_image_line(pv, efm, lag, x, c):
+    """Re(sum c[3 * k + m] * q[k, m]) over the whole block, the basis q as
+    efm_image_project's."""
+    L = len(pv)
+    vr = pv.view(np.float32)
+    er = efm.view(np.float32)
+    line = np.zeros(L, dtype=np.float32)
+    for k in range(3):
+        a0, b0 = np.float32(c[3 * k].real), np.float32(c[3 * k].imag)
+        a1, b1 = np.float32(c[3 * k + 1].real), np.float32(c[3 * k + 1].imag)
+        a2, b2 = np.float32(c[3 * k + 2].real), np.float32(c[3 * k + 2].imag)
+        d = (k - 1) * lag
+        for t in range(L):
+            i = t - d
+            if i < 0:
+                i += L
+            elif i >= L:
+                i -= L
+            xt = x[t]
+            wr = (a2 * xt + a1) * xt + a0
+            wi = (b2 * xt + b1) * xt + b0
+            pr = vr[2 * t] * er[2 * i] + vr[2 * t + 1] * er[2 * i + 1]
+            pi = vr[2 * t + 1] * er[2 * i] - vr[2 * t] * er[2 * i + 1]
+            line[t] += wr * pr - wi * pi
+    return line
+
+
 @njit(cache=True, nogil=True)
 def unwrap_hilbert32(hilbert, freq_hz):
     """unwrap_hilbert for a complex64 analytic signal, in single precision.
