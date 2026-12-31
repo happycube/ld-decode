@@ -32,11 +32,17 @@ from .pulses import (
 from .dsp import (
     angular_mean_helper,
     circular_mean_halfcycles,
+    clip_luma_rotation,
     line6_burst_self_referenced,
     line6_burst_state,
     compute_linelocs_kernel,
     equalise_chroma_gain,
+    equalise_chroma_gain_hz,
     equalise_chroma_gain_phase,
+    equalise_chroma_gain_phase_hz,
+    equalise_chroma_gain_phase_u16,
+    equalise_chroma_gain_u16,
+    hz_to_padded_ire32,
     scale_luma_above_blanking,
     hz_to_output_array,
     nb_absmax,
@@ -53,6 +59,7 @@ from .dsp import (
     scale_spline_pair,
     select_band,
     spline_pieces,
+    u16_to_padded_ire32,
 )
 
 
@@ -229,6 +236,32 @@ def _chroma_dg_band(spectrum, band, padded_len, quadrature=False):
     return spfft.irfft(selected, padded_len)
 
 
+def _chroma_dg_extract_bands(padded, padded_len, guard, n, fs_mhz, need_phase):
+    """Extract luma, chroma, and optional quadrature bands from a padded float32
+    IRE buffer, reusing one working spectrum buffer across all inverse transforms."""
+    field = slice(guard, guard + n)
+    band, low = _chroma_dg_bands(padded_len, fs_mhz)
+    spectrum = spfft.rfft(padded, overwrite_x=True)
+    selected = np.zeros(len(spectrum), dtype=np.complex64)
+
+    w_low, lo_l, hi_l = low
+    select_band(spectrum, w_low, lo_l, hi_l, selected, False)
+    luma = spfft.irfft(selected, padded_len)[field]
+    selected[lo_l:hi_l] = 0
+
+    w_band, lo_b, hi_b = band
+    select_band(spectrum, w_band, lo_b, hi_b, selected, False)
+    chroma = spfft.irfft(selected, padded_len)[field]
+
+    quadrature = None
+    if need_phase:
+        # Overwrites [lo_b:hi_b] directly; every bin outside is already zero.
+        select_band(spectrum, w_band, lo_b, hi_b, selected, True)
+        quadrature = spfft.irfft(selected, padded_len)[field]
+
+    return luma, chroma, quadrature
+
+
 def _correct_chroma_vs_luma(ire, fs_mhz, slope, phase, luma_gain=1.0):
     """Core of the differential gain/phase corrector, in IRE.
 
@@ -266,18 +299,14 @@ def _correct_chroma_vs_luma(ire, fs_mhz, slope, phase, luma_gain=1.0):
     ire = np.ascontiguousarray(ire, dtype=np.float64)
     n = len(ire)
     padded_len, guard = _chroma_dg_plan(n)
-    field = slice(guard, guard + n)
-    band, low = _chroma_dg_bands(padded_len, fs_mhz)
-
     padded = _chroma_dg_pad(ire.astype(np.float32), padded_len, guard)
-    spectrum = spfft.rfft(padded)
-    luma = _chroma_dg_band(spectrum, low, padded_len)[field]
-    chroma = _chroma_dg_band(spectrum, band, padded_len)[field]
+    luma, chroma, quadrature = _chroma_dg_extract_bands(
+        padded, padded_len, guard, n, fs_mhz, phase != 0.0
+    )
     if phase == 0.0:
         out = equalise_chroma_gain(ire, luma, chroma, slope,
                                    CHROMA_DG_ANCHOR_IRE)
     else:
-        quadrature = _chroma_dg_band(spectrum, band, padded_len, True)[field]
         level = np.clip(luma, 0.0, None)
         rotation = level * np.float32(-np.deg2rad(phase))
         out = equalise_chroma_gain_phase(
@@ -322,11 +351,25 @@ def apply_chroma_dg_correction(hz_samples, rf, slope, phase=0.0, luma_gain=1.0):
     returns the corrected stream, same dtype domain (float).
     """
     dp = rf.DecoderParams
-    ire0, hz_ire = dp["ire0"], dp["hz_ire"]
-    ire = (np.asarray(hz_samples, dtype=np.float64) - ire0) / hz_ire
-    ire = _correct_chroma_vs_luma(ire, rf.SysParams["outfreq"], slope, phase,
-                                  luma_gain)
-    return (ire * hz_ire + ire0).astype(np.float32)
+    ire0, hz_ire = float(dp["ire0"]), float(dp["hz_ire"])
+    hz = np.ascontiguousarray(hz_samples)
+    if hz.dtype not in (np.float32, np.float64):
+        hz = hz.astype(np.float64)
+    n = len(hz)
+    padded_len, guard = _chroma_dg_plan(n)
+    padded = hz_to_padded_ire32(hz, padded_len, guard, ire0, 1.0 / hz_ire)
+    luma, chroma, quadrature = _chroma_dg_extract_bands(
+        padded, padded_len, guard, n, rf.SysParams["outfreq"], phase != 0.0
+    )
+    if phase == 0.0:
+        return equalise_chroma_gain_hz(
+            hz, luma, chroma, slope, CHROMA_DG_ANCHOR_IRE, luma_gain, ire0, hz_ire
+        )
+    rotation = clip_luma_rotation(luma, -np.deg2rad(phase))
+    return equalise_chroma_gain_phase_hz(
+        hz, luma, np.cos(rotation), np.sin(rotation), chroma, quadrature,
+        slope, CHROMA_DG_ANCHOR_IRE, luma_gain, ire0, hz_ire
+    )
 
 
 def apply_chroma_dg_correction_output(picture, field, slope, phase=0.0,
@@ -342,12 +385,28 @@ def apply_chroma_dg_correction_output(picture, field, slope, phase=0.0,
     samples = np.asarray(picture)
     if samples.dtype != np.uint16:
         samples = np.frombuffer(samples, dtype=np.uint16)
-    ire = field.output_to_ire(samples.astype(np.float64))
-    ire = _correct_chroma_vs_luma(
-        ire, field.rf.SysParams["outfreq"], slope, phase, luma_gain)
-    out = ((ire - field.rf.DecoderParams["vsync_ire"]) * field.out_scale
-           + field.rf.SysParams["outputZero"] + 0.5)
-    return np.clip(out, 0, 65535).astype(np.uint16)
+    samples = np.ascontiguousarray(samples, dtype=np.uint16)
+    n = len(samples)
+    padded_len, guard = _chroma_dg_plan(n)
+    out_scale = float(field.out_scale)
+    out_zero = float(field.rf.SysParams["outputZero"])
+    vsync_ire = float(field.rf.DecoderParams["vsync_ire"])
+    padded = u16_to_padded_ire32(
+        samples, padded_len, guard, 1.0 / out_scale, out_zero, vsync_ire
+    )
+    luma, chroma, quadrature = _chroma_dg_extract_bands(
+        padded, padded_len, guard, n, field.rf.SysParams["outfreq"], phase != 0.0
+    )
+    if phase == 0.0:
+        return equalise_chroma_gain_u16(
+            samples, luma, chroma, slope, CHROMA_DG_ANCHOR_IRE, luma_gain,
+            out_scale, out_zero, vsync_ire
+        )
+    rotation = clip_luma_rotation(luma, -np.deg2rad(phase))
+    return equalise_chroma_gain_phase_u16(
+        samples, luma, np.cos(rotation), np.sin(rotation), chroma, quadrature,
+        slope, CHROMA_DG_ANCHOR_IRE, luma_gain, out_scale, out_zero, vsync_ire
+    )
 
 
 def chroma_dg_output_key(rf, slope, phase, luma_gain=1.0):
@@ -1346,7 +1405,7 @@ class Field:
             linebad = linebad.astype(np.bool_)
 
         linelocs2 = refine_hsync_zcs(
-            np.ascontiguousarray(self.data["video"]["demod_05"]),
+            self.data["video"]["demod_05"],
             linelocs1,
             linebad,
             len(linelocs1),
@@ -1458,9 +1517,11 @@ class Field:
             # metrics; the written picture loses the image beat.  One pass
             # resamples both.
             dsclean = np.zeros((linesout * outwidth), dtype=np.float32)
+            demod_c = np.ascontiguousarray(video["demod"], dtype=np.float32)
+            image_c = np.ascontiguousarray(video["demod_image"], dtype=np.float32)
             scale_spline_pair(
-                video["demod"].astype(np.float32, copy=False),
-                video["demod_image"].astype(np.float32, copy=False),
+                demod_c,
+                image_c,
                 dsout,
                 dsclean,
                 outwidth * (self.lineoffset + 1),
@@ -1476,8 +1537,15 @@ class Field:
             self.dspicture_out = self.hz_to_output(dsclean)
             return self.dspicture_out, self.dsaudio, self.efmout
 
+        # Pack the structured-array field view (20-byte stride) into a
+        # contiguous float32 buffer once so the 16-tap sinc kernel loads
+        # adjacent cache lines with vector instructions.
+        buf = np.ascontiguousarray(video[channel], dtype=np.float32)
+        if final and channel == "demod" and "demod_image" not in (video.dtype.names or ()):
+            self._demod_contig = buf
+
         scale_spline(
-            self.data["video"][channel].astype(np.float32, copy=False),
+            buf,
             dsout,
             outwidth * (self.lineoffset + 1),
             np.arange(npixels) * outscale,
@@ -1603,6 +1671,7 @@ class Field:
         "validpulses",
         "rf",
         "anchor",
+        "_demod_contig",
     )
 
     def prepare_transport(self, keep_demod=False):
@@ -1625,10 +1694,14 @@ class Field:
         self.anchor_out = FieldAnchor.from_field(self)
         if keep_demod and self.data is not None:
             cleaned = self.image_cleaned_demod()
-            self.transport_demod = np.ascontiguousarray(
-                self.data["video"]["demod"] if cleaned is None else cleaned,
-                dtype=np.float32
-            )
+            if cleaned is not None:
+                self.transport_demod = np.ascontiguousarray(cleaned, dtype=np.float32)
+            elif getattr(self, "_demod_contig", None) is not None:
+                self.transport_demod = self._demod_contig
+            else:
+                self.transport_demod = np.ascontiguousarray(
+                    self.data["video"]["demod"], dtype=np.float32
+                )
 
         for attr in self.TRANSPORT_STRIP:
             if hasattr(self, attr):
@@ -2014,51 +2087,29 @@ class FieldPAL(Field):
             linelocs = linelocs.copy()
 
         n = 323
+        linelocs_arr = np.asarray(linelocs, dtype=np.float64)
+        length_px = self.usectoinpx(6)
+        zcs, plen = refine_pilot_zcs(
+            self.data["video"]["demod_pilot"],
+            linelocs_arr,
+            n,
+            float(length_px),
+            float(self.rf.freq),
+            float(self.rf.linelen),
+            float(self.rf.SysParams["pilot_mhz"]),
+            self.lineoffset,
+        )
 
-        if self.lineoffset == 0:
-            length_px = self.usectoinpx(6)
-            zcs, plen = refine_pilot_zcs(
-                np.ascontiguousarray(self.data["video"]["demod_pilot"]),
-                np.asarray(linelocs, dtype=np.float64),
-                n,
-                float(length_px),
-                float(self.rf.freq),
-                float(self.rf.linelen),
-                float(self.rf.SysParams["pilot_mhz"]),
-            )
-        else:
-            plen = np.empty(n)
-            zcs = np.empty(n)
-            prev = 0.0
-            for l in range(0, n):
-                adjfreq = self.rf.freq
-                if l > 1:
-                    spacing = (linelocs[l] - linelocs[l - 1]) / self.rf.linelen
-                    if spacing > 0.1:
-                        # a long line (slow disc) stretches the pilot period too
-                        adjfreq *= spacing
-
-                plen[l] = (adjfreq / self.rf.SysParams["pilot_mhz"]) / 2
-
-                ls = self.lineslice(l, 0, 6, linelocs)
-                lsoffset = linelocs[l] - ls.start
-
-                pilots = self.data["video"]["demod_pilot"][ls]
-                peakloc = np.argmax(np.abs(pilots))
-
-                zc_base = calczc(pilots, peakloc, 0)
-                zcs[l] = (zc_base - lsoffset) / plen[l] if zc_base is not None else prev
-                prev = zcs[l]
-
-        angles = angular_mean_helper(np.array(zcs))
+        angles = angular_mean_helper(zcs)
         am = np.angle(np.mean(angles)) / (np.pi * 2)
-        if (am < 0):
+        if am < 0:
             am = 1 + am
 
-        for line in range(0, n):
-            linelocs[line] += (phase_distance(zcs[line], am) * plen[line]) * 1
+        d = (zcs - np.floor(zcs)) - am
+        d = np.where(d < -0.5, d + 1.0, np.where(d > 0.5, d - 1.0, d))
+        linelocs_arr[:n] += d * plen
 
-        return np.array(linelocs)
+        return linelocs_arr
 
     def get_following_field_number(self):
         self.phase_id_fallback = True
@@ -2237,7 +2288,11 @@ class FieldPAL(Field):
         if self.data is not None:
             demod = self.image_cleaned_demod()
             if demod is None:
-                demod = self.data["video"]["demod"].astype(np.float32, copy=False)
+                demod = getattr(self, "_demod_contig", None)
+                if demod is None:
+                    demod = np.ascontiguousarray(
+                        self.data["video"]["demod"], dtype=np.float32
+                    )
         elif self.transport_demod is not None:
             demod = self.transport_demod
         else:

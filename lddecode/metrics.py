@@ -5,8 +5,8 @@ from collections.abc import Iterable
 import numpy as np
 
 from .filters import inrange
-from .dsp import (carrier_amplitude, nb_mean, nb_median, rms, roundfloat,
-                  tone_sideband_powers)
+from .dsp import (carrier_amplitude, measure_line_levels, nb_mean, nb_median,
+                  rms, roundfloat, tone_sideband_powers)
 
 
 def detect_levels(rf, field, output_lines, *, return_measured=False):
@@ -20,8 +20,6 @@ def detect_levels(rf, field, output_lines, *, return_measured=False):
     inside the 95-110 IRE acceptance window (False when ``ire100_hz``
     fell back to ``rf.iretohz(100)``).
     """
-    sync_hzs = []
-    ire0_hzs = []
     ire100_hzs = []
 
     for wl in (
@@ -36,31 +34,36 @@ def detect_levels(rf, field, output_lines, *, return_measured=False):
         if inrange(freq_ire, 95, 110):
             ire100_hzs.append(freq)
 
-    for line in range(12, output_lines):
-        lsa = field.lineslice(line, 0.25, 4)
-
-        begin_ire0 = rf.SysParams["colorBurstUS"][1]
-        end_ire0 = rf.SysParams["activeVideoUS"][0]
-        lsb = field.lineslice(line, begin_ire0 + 0.25, end_ire0 - begin_ire0 - 0.5)
-
-        # compute wow adjustment
-        thislinelen = (
-            field.linelocs[line + field.lineoffset]
-            - field.linelocs[line + field.lineoffset - 1]
-        )
-        adj = rf.linelen / thislinelen
-
-        if inrange(adj, 0.98, 1.02):
-            sync_hzs.append(nb_median(field.data["video"]["demod_05"][lsa]) / adj)
-            ire0_hzs.append(nb_median(field.data["video"]["demod_05"][lsb]) / adj)
+    begin_ire0 = rf.SysParams["colorBurstUS"][1]
+    end_ire0 = rf.SysParams["activeVideoUS"][0]
+    linelocs = np.asarray(field.linelocs, dtype=np.float64)
+    linecount = (
+        field.linecount
+        if field.linecount is not None
+        else len(linelocs) - 1 - field.lineoffset
+    )
+    sync_med, ire0_med, valid_lines = measure_line_levels(
+        field.data["video"]["demod_05"],
+        linelocs,
+        12,
+        output_lines,
+        field.lineoffset,
+        linecount,
+        float(rf.linelen),
+        float(rf.samplesperline),
+        0.25,
+        4.0,
+        float(begin_ire0 + 0.25),
+        float(end_ire0 - begin_ire0 - 0.5),
+    )
 
     # if any of the levels are missing, use the default levels
     vsync_hz   = rf.iretohz(rf.DecoderParams["vsync_ire"])
 
     has_white  = len(ire100_hzs) > 0
-    m_synchz   = np.median(sync_hzs)   if len(sync_hzs) else vsync_hz
-    m_ire0hz   = np.median(ire0_hzs)   if len(ire0_hzs) else rf.iretohz(0)
-    m_ire100hz = np.median(ire100_hzs) if has_white     else rf.iretohz(100)
+    m_synchz   = sync_med              if valid_lines else vsync_hz
+    m_ire0hz   = ire0_med              if valid_lines else rf.iretohz(0)
+    m_ire100hz = np.median(ire100_hzs) if has_white   else rf.iretohz(100)
 
     if return_measured:
         return m_synchz, m_ire0hz, m_ire100hz, has_white

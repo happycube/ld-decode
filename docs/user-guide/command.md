@@ -561,9 +561,9 @@ ld-decode -f 8fsc input.ldf output
 #### `-t threads`, `--threads threads`
 Number of worker processes to decode fields with.
 - **Type:** Integer
-- **Default:** 0 (auto): the machine's physical cores minus 2, capped at 10
+- **Default:** 0 (auto): the machine's physical cores minus 2, capped at 4
 - **Range:** 1 (serial decode) to number of CPU cores
-- **Note:** The workers are FFT-bound, so counting SMT (hyper-threading) siblings as cores oversubscribes the machine; an 8-core/16-thread CPU decodes faster with 6 workers than with 10. A threaded decode tolerates minor MTF drift and chroma DG trims in fields decoded ahead, so its output can differ slightly with the thread count; add `--exact-speculation` for output bit-identical to `-t 1`.
+- **Note:** The workers are FFT-bound and share the CPU's last-level cache, so throughput plateaus or drops past 4 workers on typical machines (and counting SMT/hyper-threading siblings oversubscribes the cores); pass `-t N` explicitly to use more workers. A threaded decode tolerates minor MTF drift and chroma DG trims in fields decoded ahead, so its output can differ slightly with the thread count; add `--exact-speculation` for output bit-identical to `-t 1`.
 
 **Example:**
 ```bash

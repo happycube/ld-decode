@@ -215,10 +215,12 @@ def test_an_explicit_thread_count_is_used_as_given():
     assert extra("-t", "4")["threads"] == 4
 
 
-@pytest.mark.parametrize("cores, threads", [(2, 1), (3, 1), (8, 6), (12, 10), (36, 10)])
+@pytest.mark.parametrize(
+    "cores, threads", [(2, 1), (3, 1), (5, 3), (6, 4), (12, 4), (36, 4)]
+)
 def test_the_default_thread_count_is_chosen_from_the_machine(cores, threads):
     """Auto leaves two cores for the OS and the main loop, keeps at least
-    one, and caps at ten."""
+    one, and caps at four."""
     assert extra(cores=cores)["threads"] == threads
 
 

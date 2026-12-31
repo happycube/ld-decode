@@ -161,7 +161,7 @@ def scale_field(
 
         start = coord_int - half_taps_m1
 
-        result = 0.0
+        result = np.float32(0.0)
         for t in range(sinc_tap_count):
             ws = w_start[t]
             result += buf[start + t] * (ws + phase_alpha * (w_end[t] - ws))
@@ -212,7 +212,7 @@ def scale_positions(buf, dsout, pixel_locs, wowfactors, sinc_lut,
 
         start = coord_int - half_taps_m1
 
-        result = 0.0
+        result = np.float32(0.0)
         for t in range(sinc_tap_count):
             ws = w_start[t]
             result += buf[start + t] * (ws + phase_alpha * (w_end[t] - ws))
@@ -290,7 +290,7 @@ def scale_spline(buf, dsout, out_start, xq, breaks, coeffs, sinc_lut,
 
             start = coord_int - half_taps_m1
 
-            result = 0.0
+            result = np.float32(0.0)
             for t in range(sinc_tap_count):
                 ws = w_start[t]
                 result += buf[start + t] * (ws + phase_alpha * (w_end[t] - ws))
@@ -352,8 +352,8 @@ def scale_spline_pair(buf, image, dsout, dsclean, out_start, xq, breaks,
 
             start = coord_int - half_taps_m1
 
-            result = 0.0
-            clean = 0.0
+            result = np.float32(0.0)
+            clean = np.float32(0.0)
             for t in range(sinc_tap_count):
                 ws = w_start[t]
                 w = ws + phase_alpha * (w_end[t] - ws)
@@ -850,12 +850,14 @@ def angular_mean_helper(x, cycle_len=1.0, zero_base=True):
         naive computation could be changed to rotate around 0.5,
         that breaks down when things are out of phase...)
     """
-    x2 = x - x.astype(np.int32)  # not strictly necessary but slightly more precise
-
-    # refer to https://en.wikipedia.org/wiki/Mean_of_circular_quantities
-    angles = [np.e ** (1j * f * np.pi * 2 / cycle_len) for f in x2]
-
-    return angles
+    n = len(x)
+    out = np.empty(n, dtype=np.complex128)
+    scale = (np.pi * 2.0) / cycle_len
+    for i in range(n):
+        f = x[i] - np.int32(x[i])  # not strictly necessary but slightly more precise
+        # refer to https://en.wikipedia.org/wiki/Mean_of_circular_quantities
+        out[i] = np.exp(1j * f * scale)
+    return out
 
 
 @njit(cache=True)
@@ -1130,7 +1132,9 @@ def refine_hsync_zcs(
 
 
 @njit(cache=True, nogil=True)
-def refine_pilot_zcs(demod_pilot, linelocs, n, length_px, freq, linelen, pilot_mhz):
+def refine_pilot_zcs(
+    demod_pilot, linelocs, n, length_px, freq, linelen, pilot_mhz, lineoffset=0
+):
     zcs = np.empty(n, dtype=np.float64)
     plen = np.empty(n, dtype=np.float64)
     prev = 0.0
@@ -1144,10 +1148,10 @@ def refine_pilot_zcs(demod_pilot, linelocs, n, length_px, freq, linelen, pilot_m
         pl = (adjfreq / pilot_mhz) / 2
         plen[l] = pl
 
-        begin = linelocs[l]
+        begin = linelocs[l + lineoffset]
         start = int(begin)
         stop = int(begin + length_px + 1)
-        lsoffset = begin - start
+        lsoffset = linelocs[l] - start
 
         pilots = demod_pilot[start:stop]
 
@@ -1169,6 +1173,69 @@ def refine_pilot_zcs(demod_pilot, linelocs, n, length_px, freq, linelen, pilot_m
         prev = zcs[l]
 
     return zcs, plen
+
+
+@njit(cache=True, nogil=True)
+def measure_line_levels(
+    demod_05,
+    linelocs,
+    start_line,
+    output_lines,
+    lineoffset,
+    linecount,
+    rf_linelen,
+    samplesperline,
+    sync_begin_us,
+    sync_len_us,
+    ire0_begin_us,
+    ire0_len_us,
+):
+    """Per-line sync tip and back-porch (0 IRE) median frequencies with wow
+    correction, returning ``(sync_median_hz, ire0_median_hz, valid_lines)``."""
+    max_n = output_lines - start_line
+    if max_n <= 0:
+        return 0.0, 0.0, 0
+
+    sync_hzs = np.empty(max_n, dtype=np.float64)
+    ire0_hzs = np.empty(max_n, dtype=np.float64)
+    count = 0
+    sync_len_px = sync_len_us * samplesperline * rf_linelen
+    ire0_len_px = ire0_len_us * samplesperline * rf_linelen
+    limit_line = linecount + lineoffset
+
+    for line in range(start_line, output_lines):
+        line_adj = line + lineoffset
+        thislinelen = linelocs[line_adj] - linelocs[line_adj - 1]
+        if thislinelen <= 0.0:
+            continue
+        adj = rf_linelen / thislinelen
+        if 0.98 <= adj <= 1.02:
+            if line_adj >= limit_line:
+                ll = thislinelen
+            elif line_adj > 0:
+                ll = (linelocs[line_adj + 1] - linelocs[line_adj - 1]) * 0.5
+            else:
+                ll = linelocs[1] - linelocs[0]
+            if ll <= 0.0:
+                ll = rf_linelen
+            lfreq = samplesperline * ll
+
+            base = linelocs[line_adj]
+            a_begin = base + sync_begin_us * lfreq
+            a0 = int(a_begin)
+            a1 = int(a_begin + sync_len_px + 1.0)
+            b_begin = base + ire0_begin_us * lfreq
+            b0 = int(b_begin)
+            b1 = int(b_begin + ire0_len_px + 1.0)
+
+            sync_hzs[count] = np.median(demod_05[a0:a1]) / adj
+            ire0_hzs[count] = np.median(demod_05[b0:b1]) / adj
+            count += 1
+
+    if count == 0:
+        return 0.0, 0.0, 0
+
+    return float(np.median(sync_hzs[:count])), float(np.median(ire0_hzs[:count])), count
 
 
 # ---------------------------------------------------------------------------
@@ -1265,6 +1332,188 @@ def scale_luma_above_blanking(out, ire, chroma, gain):
         level = ire[i] - chroma[i]
         if level > 0.0:
             out[i] += g * level
+
+
+@njit(cache=True, nogil=True)
+def u16_to_padded_ire32(samples, padded_len, guard, inv_out_scale, out_zero, vsync_ire):
+    """Convert uint16 TBC samples to periodically padded float32 IRE in one pass."""
+    n = samples.shape[0]
+    padded = np.empty(padded_len, dtype=np.float32)
+    for i in range(guard):
+        padded[i] = np.float32(
+            (np.float64(samples[n - guard + i]) - out_zero) * inv_out_scale + vsync_ire
+        )
+    for i in range(n):
+        padded[guard + i] = np.float32(
+            (np.float64(samples[i]) - out_zero) * inv_out_scale + vsync_ire
+        )
+    rem = padded_len - n - guard
+    for i in range(rem):
+        padded[guard + n + i] = np.float32(
+            (np.float64(samples[i % n]) - out_zero) * inv_out_scale + vsync_ire
+        )
+    return padded
+
+
+@njit(cache=True, nogil=True)
+def hz_to_padded_ire32(hz_samples, padded_len, guard, ire0, inv_hz_ire):
+    """Convert Hz samples to periodically padded float32 IRE in one pass."""
+    n = hz_samples.shape[0]
+    padded = np.empty(padded_len, dtype=np.float32)
+    for i in range(guard):
+        padded[i] = np.float32((np.float64(hz_samples[n - guard + i]) - ire0) * inv_hz_ire)
+    for i in range(n):
+        padded[guard + i] = np.float32((np.float64(hz_samples[i]) - ire0) * inv_hz_ire)
+    rem = padded_len - n - guard
+    for i in range(rem):
+        padded[guard + n + i] = np.float32((np.float64(hz_samples[i % n]) - ire0) * inv_hz_ire)
+    return padded
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def clip_luma_rotation(luma, neg_rad_phase):
+    """Compute max(luma, 0) * (-radians(phase)) in float32 in a single pass."""
+    n = luma.shape[0]
+    rot = np.empty(n, dtype=np.float32)
+    zero = np.float32(0.0)
+    scale_f32 = np.float32(neg_rad_phase)
+    for i in range(n):
+        lv = luma[i]
+        if lv < zero:
+            lv = zero
+        rot[i] = lv * scale_f32
+    return rot
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_u16(samples, luma, chroma, slope, anchor, luma_gain,
+                             out_scale, out_zero, vsync_ire):
+    """Fused gain-only chroma DG + optional luma gain directly on uint16 TBC samples."""
+    n = samples.shape[0]
+    out = np.empty(n, dtype=np.uint16)
+    inv_scale = 1.0 / out_scale
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(samples[i]) - out_zero) * inv_scale + vsync_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        c = chroma[i]
+        val = ire + (numerator / (1.0 + slope * lv) - 1.0) * c
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        u = (val - vsync_ire) * out_scale + out_zero + 0.5
+        if u < 0.0:
+            u = 0.0
+        elif u > 65535.0:
+            u = 65535.0
+        out[i] = np.uint16(u)
+    return out
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_phase_u16(samples, luma, cos_rotation, sin_rotation,
+                                   chroma, quadrature, slope, anchor, luma_gain,
+                                   out_scale, out_zero, vsync_ire):
+    """Fused gain+phase chroma DG + optional luma gain directly on uint16 TBC samples."""
+    n = samples.shape[0]
+    out = np.empty(n, dtype=np.uint16)
+    inv_scale = 1.0 / out_scale
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(samples[i]) - out_zero) * inv_scale + vsync_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        gain = numerator / (1.0 + slope * lv)
+        c = chroma[i]
+        val = (ire + (gain * cos_rotation[i] - 1.0) * c
+               - gain * sin_rotation[i] * quadrature[i])
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        u = (val - vsync_ire) * out_scale + out_zero + 0.5
+        if u < 0.0:
+            u = 0.0
+        elif u > 65535.0:
+            u = 65535.0
+        out[i] = np.uint16(u)
+    return out
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_hz(hz_samples, luma, chroma, slope, anchor, luma_gain,
+                            ire0, hz_ire):
+    """Fused gain-only chroma DG + optional luma gain directly on Hz samples -> float32."""
+    n = hz_samples.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    inv_hz_ire = 1.0 / hz_ire
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(hz_samples[i]) - ire0) * inv_hz_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        c = chroma[i]
+        val = ire + (numerator / (1.0 + slope * lv) - 1.0) * c
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        out[i] = np.float32(val * hz_ire + ire0)
+    return out
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_phase_hz(hz_samples, luma, cos_rotation, sin_rotation,
+                                  chroma, quadrature, slope, anchor, luma_gain,
+                                  ire0, hz_ire):
+    """Fused gain+phase chroma DG + optional luma gain directly on Hz samples -> float32."""
+    n = hz_samples.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    inv_hz_ire = 1.0 / hz_ire
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(hz_samples[i]) - ire0) * inv_hz_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        gain = numerator / (1.0 + slope * lv)
+        c = chroma[i]
+        val = (ire + (gain * cos_rotation[i] - 1.0) * c
+               - gain * sin_rotation[i] * quadrature[i])
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        out[i] = np.float32(val * hz_ire + ire0)
+    return out
+
+
+@njit(nogil=True, cache=True)
+def band_mean_power(spectrum, lo, hi):
+    """Mean squared magnitude |spectrum[lo:hi]|^2, accumulated in float64."""
+    count = hi - lo
+    if count <= 0:
+        return 0.0
+    acc = 0.0
+    for i in range(lo, hi):
+        v = spectrum[i]
+        re = np.float64(v.real)
+        im = np.float64(v.imag)
+        acc += re * re + im * im
+    return acc / count
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ from .filters import (
 )
 from .dsp import (
     band_baseband,
+    band_mean_power,
     band_subtract,
     coherent_line_estimate,
     unit_phasor,
@@ -57,6 +58,11 @@ from .dsp import (
     readout_compensation,
     video_eq_db,
 )
+
+
+def _mtf_response_dtype(base):
+    """Single-precision dtype matching a real or complex MTF_half base."""
+    return np.complex64 if np.iscomplexobj(base) else np.float32
 
 
 try:
@@ -499,7 +505,9 @@ class RFDecode:
         half = self.Filters["Fefm"][: self.blocklen // 2 + 1] * 0.5
         half[0] = self.Filters["Fefm"][0].real
         half[-1] = self.Filters["Fefm"][self.blocklen // 2].real
-        self.Filters["Fefm_half"] = half
+        # Stored in single precision, matching demodblock's complex64 spectrum
+        # and half_product scratch buffer; Fefm stays complex128 for design readers.
+        self.Filters["Fefm_half"] = half.astype(np.complex64)
 
     def _efm_hardware_frontend(self):
         """Hardware-derived EFM front end as frequency-domain coefficients.
@@ -1182,14 +1190,17 @@ class RFDecode:
 
     def mtf_response_at(self, scaled_level):
         """The pre-demod MTF compensation (positive half spectrum) for a
-        scaled level, in MTF_half's dtype: the pole pair raised to the
-        level, or the readout model's compensation at the cutoff the
+        scaled level, evaluated in double precision and cast to single
+        precision (float32 when MTF_half is real, complex64 when complex)
+        to match demodblock's complex64 spectrum: the pole pair raised to
+        the level, or the readout model's compensation at the cutoff the
         level names (dsp.readout_compensation)."""
         base = self.Filters["MTF_half"]
+        out_dtype = _mtf_response_dtype(base)
         if self.mtf_model != "readout":
-            return base ** scaled_level
+            return (base ** scaled_level).astype(out_dtype, copy=False)
         if scaled_level <= 0:
-            return np.ones_like(base)
+            return np.ones(base.shape, dtype=out_dtype)
         DP = self.DecoderParams
         cutoff = DP["readout_ref_cutoff_hz"] / scaled_level
         freqs = np.arange(len(base)) * (self.freq_hz / self.blocklen)
@@ -1200,7 +1211,7 @@ class RFDecode:
             rim_intensity=DP["readout_rim_intensity"],
             chain=self._readout_chain(),
             zero_min_hz=DP.get("readout_zero_min_hz", 0.0))
-        return comp.astype(base.dtype)
+        return comp.astype(out_dtype, copy=False)
 
     def mtf_response(self, mtf_level):
         """``mtf_response_at(mtf_level)`` (the pole pair raised to the level,
@@ -1280,9 +1291,12 @@ class RFDecode:
             slots["video"] = (slot_depth, video)
         mtf_half = self.Filters.get("MTF_half")
         if mtf_half is not None:
-            # The response has the shape and dtype of the base it is
-            # raised from, whatever the exponent.
-            slots["mtf"] = (slot_depth, {"MTF_response": mtf_half})
+            # The response has MTF_half's shape and single-precision dtype,
+            # matching mtf_response_at() whatever the exponent.
+            slots["mtf"] = (
+                slot_depth,
+                {"MTF_response": np.empty(mtf_half.shape, dtype=_mtf_response_dtype(mtf_half))},
+            )
 
         return {"arrays": arrays, "slots": slots}
 
@@ -1968,17 +1982,30 @@ class RFDecode:
         (+-100..250 kHz).  Discs with analog audio measure >15x on both
         carriers; discs without (EFM/digital-only) measure ~1x or less, so a
         threshold of 5 separates them cleanly."""
-        fpb = self.freq_hz / self.blocklen
+        SP = self.SysParams
+        key = (self.freq_hz, self.blocklen, SP["audio_lfreq"], SP["audio_rfreq"])
+        cached = getattr(self, "_pal_carrier_bins_cache", None)
+        if cached is None or cached[0] != key:
+            fpb = self.freq_hz / self.blocklen
+            bins = []
+            for fcarrier in (SP["audio_lfreq"], SP["audio_rfreq"]):
+                bins.append((
+                    int((fcarrier - 40e3) / fpb),
+                    int((fcarrier + 40e3) / fpb) + 1,
+                    int((fcarrier - 175e3 - 75e3) / fpb),
+                    int((fcarrier - 175e3 + 75e3) / fpb) + 1,
+                    int((fcarrier + 175e3 - 75e3) / fpb),
+                    int((fcarrier + 175e3 + 75e3) / fpb) + 1,
+                ))
+            cached = (key, tuple(bins))
+            self._pal_carrier_bins_cache = cached
 
-        def bandpower(f0, width):
-            lo, hi = int((f0 - width) / fpb), int((f0 + width) / fpb) + 1
-            return np.mean(sqsum(indata_fft[lo:hi]) ** 2)
-
-        for fcarrier in (self.SysParams["audio_lfreq"], self.SysParams["audio_rfreq"]):
-            carrier = bandpower(fcarrier, 40e3)
-            flank = (
-                bandpower(fcarrier - 175e3, 75e3) + bandpower(fcarrier + 175e3, 75e3)
-            ) / 2
+        for c_lo, c_hi, fl_lo, fl_hi, fr_lo, fr_hi in cached[1]:
+            carrier = band_mean_power(indata_fft, c_lo, c_hi)
+            flank = 0.5 * (
+                band_mean_power(indata_fft, fl_lo, fl_hi)
+                + band_mean_power(indata_fft, fr_lo, fr_hi)
+            )
             if carrier < threshold * flank:
                 return False
 
@@ -2175,40 +2202,47 @@ class RFDecode:
         fs = self.freq_hz * L / bl
         fpb = self.freq_hz / bl
         hw = self.IMAGE_CANCEL_HALFBAND_HZ
-
-        def bandpower(f0, width):
-            lo, hi = int((f0 - width) / fpb), int((f0 + width) / fpb) + 1
-            return np.mean(sqsum(indata_fft[lo:hi]) ** 2)
-
-        mid = (SP["audio_lfreq"] + SP["audio_rfreq"]) / 2
-        carriers = [
-            fa for fa in (SP["audio_lfreq"], SP["audio_rfreq"])
-            if bandpower(fa, 40e3) >= 5.0 * bandpower(
-                fa + (-1 if fa < mid else 1) * (hw + 100e3), 50e3)
-        ]
-        if not carriers:
-            return None
+        fl_hz, fr_hz = SP["audio_lfreq"], SP["audio_rfreq"]
 
         start = -(-self.blockcut * L // bl)
         stop = (bl - self.blockcut_end) * L // bl
         n = stop - start
 
-        # Per-geometry constants: the fit band's rfft bins, the level
-        # low-pass and the two off-frequency control rotations over the kept
-        # span depend only on L, fs and the cut.
-        key = (L, fs, start, stop)
+        # Per-geometry constants: carrier SNR bin ranges, the fit band's rfft
+        # bins, the level low-pass cutoff bin and the two off-frequency
+        # control rotations over the kept span depend only on L, fs, bl,
+        # carrier frequencies and the cut.
+        key = (L, fs, bl, fl_hz, fr_hz, start, stop)
         cache = getattr(self, "_image_cancel_cache", None)
         if cache is None or cache[0] != key:
             fr = np.fft.rfftfreq(L, 1.0 / fs)
             lo_hz, hi_hz = self.IMAGE_CANCEL_BAND_HZ
             bins = np.nonzero((fr >= lo_hz) & (fr <= hi_hz))[0]
-            low = (fr < self.IMAGE_CANCEL_LEVEL_HZ).astype(np.float32)
+            low_end = int(np.searchsorted(fr, self.IMAGE_CANCEL_LEVEL_HZ, side="left"))
             t = np.arange(n)
             rotations = [np.exp(-2j * np.pi * off / fs * t).astype(np.complex64)
                          for off in (37e3, -53e3)]
-            cache = (key, bins[0], bins[-1] + 1, low, rotations)
+            mid = 0.5 * (fl_hz + fr_hz)
+            carrier_bins = []
+            for fa in (fl_hz, fr_hz):
+                flank_f = fa + (-1.0 if fa < mid else 1.0) * (hw + 100e3)
+                carrier_bins.append((
+                    fa,
+                    int((fa - 40e3) / fpb), int((fa + 40e3) / fpb) + 1,
+                    int((flank_f - 50e3) / fpb), int((flank_f + 50e3) / fpb) + 1,
+                    int((fa - hw) / fpb), int((fa + hw) / fpb) + 1,
+                ))
+            cache = (key, bins[0], bins[-1] + 1, low_end, rotations, tuple(carrier_bins))
             self._image_cancel_cache = cache
-        _, b0, b1, low, (e1, e2) = cache
+        _, b0, b1, low_end, (e1, e2), carrier_bins = cache
+
+        carriers = [
+            (fa, k0, k1)
+            for fa, c0, c1, f0, f1, k0, k1 in carrier_bins
+            if band_mean_power(indata_fft, c0, c1) >= 5.0 * band_mean_power(indata_fft, f0, f1)
+        ]
+        if not carriers:
+            return None
 
         # Single precision throughout but for the sums and the 4x4 solve:
         # the line is a few kHz in a demod good to ~1.4 kHz a 10-bit step,
@@ -2217,11 +2251,13 @@ class RFDecode:
         # doubled), and the level.
         dspec = npfft.rfft(demod)
         sb = np.zeros(L, dtype=np.complex64)
-        sb[b0:b1] = 2 * dspec[b0:b1]
-        sig = npfft.ifft(sb)
-        level = npfft.irfft(dspec * low, L)
-        level -= SP["ire0"]
-        level /= 100 * SP["hz_ire"]
+        sb[b0:b1] = np.float32(2.0) * dspec[b0:b1]
+        sig = npfft.ifft(sb, overwrite_x=True)
+        low_spec = np.zeros(len(dspec), dtype=np.complex64)
+        low_spec[:low_end] = dspec[:low_end]
+        level = npfft.irfft(low_spec, L, overwrite_x=True)
+        level -= np.float32(SP["ire0"])
+        level *= np.float32(1.0 / (100.0 * SP["hz_ire"]))
         kept = slice(start, stop)
         # The polynomial is only known over the levels the block visits:
         # held at its ends beyond them, so a level the block barely holds
@@ -2231,8 +2267,11 @@ class RFDecode:
         # still caption) degrades to a constant fit rather than an
         # ill-conditioned one.
         lo_lv, hi_lv = np.percentile(level[kept], (1, 99))
-        x = ((np.clip(level, lo_lv, hi_lv) - 0.5 * (lo_lv + hi_lv)) / max(
-            0.5 * (hi_lv - lo_lv), 0.05)).astype(np.float32)
+        mid_lv = np.float32(0.5 * (lo_lv + hi_lv))
+        inv_span = np.float32(1.0 / max(0.5 * (hi_lv - lo_lv), 0.05))
+        x = np.clip(level, np.float32(lo_lv), np.float32(hi_lv))
+        x -= mid_lv
+        x *= inv_span
 
         pv = unit_phasor(hilbert).astype(np.complex64, copy=False)
 
@@ -2250,11 +2289,11 @@ class RFDecode:
             return 0.5 * float(np.real(np.conj(c) @ (G @ c))) / n
 
         total = np.zeros(L, dtype=np.float32)
-        for fa in carriers:
-            k0, k1 = int((fa - hw) / fpb), int((fa + hw) / fpb) + 1
-            ab = np.zeros(L, dtype=np.complex64)
+        ab = np.empty(L, dtype=np.complex64)
+        for _fa, k0, k1 in carriers:
+            ab.fill(0)
             ab[k0:k1] = indata_fft[k0:k1]
-            a = npfft.ifft(ab)
+            a = npfft.ifft(ab, overwrite_x=True)
             peak = float(np.abs(a).max())
             if peak == 0:
                 continue
@@ -2482,7 +2521,7 @@ class RFDecode:
         if image_cancel:
             names.append("demod_image")
 
-        video_out = np.recarray(bl, dtype=[(name, np.float32) for name in names])
+        video_out = np.empty(bl, dtype=[(name, np.float32) for name in names])
         # Taken before the clip below, which is the unfiltered channel's only
         # reader and lets the clip run in place: demod is this block's own
         # array, straight out of the discriminator, and clipping it where it
@@ -2533,9 +2572,12 @@ class RFDecode:
             if image is None:
                 video_out["demod_image"] = 0.0
             else:
+                img_spec = npfft.rfft(image)
+                img_spec *= self.Filters["FVideo_rfft32"][0]
+                img_spec *= self.image_band(len(image))
                 video_out["demod_image"] = npfft.irfft(
-                    npfft.rfft(image) * self.Filters["FVideo_rfft32"][0]
-                    * self.image_band(len(image)), n=bl)
+                    img_spec, n=bl, overwrite_x=True
+                )
 
         rv["video"] = (
             video_out[self.blockcut : -self.blockcut_end] if cut else video_out
@@ -2571,7 +2613,7 @@ class RFDecode:
                 stage1_out.append(a1u)
 
             # Cast on assignment, as the video channels above do.
-            audio_out = np.recarray(
+            audio_out = np.empty(
                 stage1_out[0].shape[0],
                 dtype=[("audio_left", np.float32), ("audio_right", np.float32)],
             )

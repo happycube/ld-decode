@@ -192,6 +192,22 @@ def test_decimator_is_unaffected_by_how_the_input_is_chunked():
     assert np.array_equal(np.concatenate(pieces), whole)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 5, 31, 997])
+def test_decimator_int16_matches_float64_across_chunk_sizes(chunk_size):
+    rng = np.random.default_rng(54321)
+    signal_i16 = rng.integers(-20000, 20001, size=4099, dtype=np.int16)
+    signal_f64 = signal_i16.astype(np.float64)
+
+    expected = StreamingDecimator(FS).process(signal_f64)
+    dec_i16 = StreamingDecimator(FS)
+    pieces = [
+        dec_i16.process(signal_i16[start : start + chunk_size])
+        for start in range(0, len(signal_i16), chunk_size)
+    ]
+
+    assert np.array_equal(np.concatenate(pieces), expected)
+
+
 # --- Task 2.1: DC block and AGC ---------------------------------------------
 
 
