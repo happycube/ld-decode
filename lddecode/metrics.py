@@ -9,10 +9,17 @@ from .dsp import (carrier_amplitude, nb_mean, nb_median, rms, roundfloat,
                   tone_sideband_powers)
 
 
-def detect_levels(rf, field, output_lines):
+def detect_levels(rf, field, output_lines, *, return_measured=False):
     """Sync, 0 IRE and 100 IRE levels of a field, from HSYNC areas and
     VITS white areas.  A pure per-field measurement (used by the AGC),
-    so it can run wherever the field's data lives."""
+    so it can run wherever the field's data lives.
+
+    When ``return_measured`` is True, returns a 4-tuple
+    ``(sync_hz, ire0_hz, ire100_hz, has_white)`` where ``has_white`` is
+    True only when at least one VITS/code-slice white measurement fell
+    inside the 95-110 IRE acceptance window (False when ``ire100_hz``
+    fell back to ``rf.iretohz(100)``).
+    """
     sync_hzs = []
     ire0_hzs = []
     ire100_hzs = []
@@ -50,10 +57,13 @@ def detect_levels(rf, field, output_lines):
     # if any of the levels are missing, use the default levels
     vsync_hz   = rf.iretohz(rf.DecoderParams["vsync_ire"])
 
-    m_synchz   = np.median(sync_hzs)   if len(sync_hzs)   else vsync_hz
-    m_ire0hz   = np.median(ire0_hzs)   if len(ire0_hzs)   else rf.iretohz(0)
-    m_ire100hz = np.median(ire100_hzs) if len(ire100_hzs) else rf.iretohz(100)
+    has_white  = len(ire100_hzs) > 0
+    m_synchz   = np.median(sync_hzs)   if len(sync_hzs) else vsync_hz
+    m_ire0hz   = np.median(ire0_hzs)   if len(ire0_hzs) else rf.iretohz(0)
+    m_ire100hz = np.median(ire100_hzs) if has_white     else rf.iretohz(100)
 
+    if return_measured:
+        return m_synchz, m_ire0hz, m_ire100hz, has_white
     return m_synchz, m_ire0hz, m_ire100hz
 
 

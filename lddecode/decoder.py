@@ -717,6 +717,11 @@ class LDdecode:
         #: first real adoption is still applied as one (with a redo).
         self._veq_held = False
         self.useAGC = extra_options.get("useAGC", True)
+        # Pooled measured white-level frequencies (readloc, ire100_hz) for
+        # _adjust_agc so a bad or missing initial white reading is corrected
+        # without letting single-field code-slice noise cause mid-decode redos.
+        self._agc_white_samples = []
+        self._agc_white_last_adopt = None
         self.wow_level_adjust_smoothing = extra_options.get("wow_level_adjust_smoothing", 0)
         self.wow_interpolation_method = extra_options.get("wow_interpolation_method", "linear")
 
@@ -3017,11 +3022,13 @@ class LDdecode:
         return True
 
     @profile
-    def detectLevels(self, field):
+    def detectLevels(self, field, *, return_measured=False):
         # Returns sync level, 0IRE, and 100IRE levels of a field
         # computed from HSYNC areas and VITS
 
-        return detect_levels(self.rf, field, self.output_lines)
+        return detect_levels(
+            self.rf, field, self.output_lines, return_measured=return_measured
+        )
 
     def AC3demodulate(self, f):
         # f.rawdata covers the file sample range [block_start, block_start
@@ -3604,25 +3611,79 @@ class LDdecode:
 
         return f, offset
 
+    #: Pooled AGC white-level tracking (_adjust_agc): keeps the newest
+    #: AGC_WHITE_KEEP measured first-field 100 IRE frequencies (Hz) within
+    #: AGC_WHITE_MAX_AGE_FIELDS, requiring AGC_WHITE_MIN_SAMPLES before a
+    #: white-only adjustment can trigger, and rate-limiting white-only moves
+    #: once committed writing has begun.
+    AGC_WHITE_KEEP = 12
+    AGC_WHITE_MIN_SAMPLES = 3
+    AGC_WHITE_MAX_AGE_FIELDS = 240
+    AGC_WHITE_MIN_ADOPT_FIELDS = 100
+
     def _adjust_agc(self, f, redo):
         if not (self.useAGC and f.isFirstField and f.sync_confidence > 80):
             return redo
 
         precomputed = getattr(f, "precomputed_levels", None)
-        sync_hz, ire0_hz, ire100_hz = (
-            precomputed if precomputed is not None else self.detectLevels(f)
+        levels = (
+            precomputed
+            if precomputed is not None
+            else self.detectLevels(f, return_measured=True)
+        )
+        if len(levels) == 4:
+            sync_hz, ire0_hz, ire100_hz, has_white = levels
+        else:
+            sync_hz, ire0_hz, ire100_hz = levels
+            has_white = True
+
+        readloc = getattr(f, "readloc", 0)
+        if has_white:
+            self._agc_white_samples = pool_reading(
+                self._agc_white_samples,
+                (readloc, float(ire100_hz)),
+                self.AGC_WHITE_KEEP,
+            )
+        bpf = getattr(self, "bytes_per_field", 0)
+        if bpf > 0 and self._agc_white_samples:
+            horizon = readloc - self.AGC_WHITE_MAX_AGE_FIELDS * bpf
+            self._agc_white_samples = [
+                x for x in self._agc_white_samples if x[0] >= horizon
+            ]
+
+        pooled_white = (
+            float(np.median([hz for _, hz in self._agc_white_samples]))
+            if len(self._agc_white_samples) >= self.AGC_WHITE_MIN_SAMPLES
+            else None
         )
 
         sync_ire_diff = nb_abs(self.rf.hztoire(sync_hz) - self.rf.DecoderParams["vsync_ire"])
         ire0_diff = nb_abs(self.rf.hztoire(ire0_hz))
+        white_diff = (
+            nb_abs(self.rf.hztoire(pooled_white) - 100.0)
+            if pooled_white is not None
+            else 0.0
+        )
 
         acceptable_diff = 2 if self.fields_written else 0.5
 
-        if max((ire0_diff, sync_ire_diff)) > acceptable_diff:
-            hz_ire = (ire100_hz - ire0_hz) / 100
-            vsync_ire = (sync_hz - ire0_hz) / hz_ire
+        black_sync_moved = max((ire0_diff, sync_ire_diff)) > acceptable_diff
+        white_moved = white_diff > acceptable_diff
+        if white_moved and not black_sync_moved and self.fields_written > 0:
+            if (
+                self._agc_white_last_adopt is not None
+                and bpf > 0
+                and (readloc - self._agc_white_last_adopt)
+                < self.AGC_WHITE_MIN_ADOPT_FIELDS * bpf
+            ):
+                white_moved = False
 
-            if vsync_ire > -20:
+        if black_sync_moved or white_moved:
+            target_white_hz = pooled_white if pooled_white is not None else ire100_hz
+            hz_ire = (target_white_hz - ire0_hz) / 100
+            vsync_ire = (sync_hz - ire0_hz) / hz_ire if hz_ire > 0 else 0.0
+
+            if hz_ire <= 0 or vsync_ire > -20:
                 logs.logger.warning(
                     f"At field #{len(self.fieldinfo)}, Auto-level detection malfunction "
                     f"(vsync IRE computed at {np.round(vsync_ire, 2)}, nominal ~= -40), "
@@ -3633,6 +3694,8 @@ class LDdecode:
                 # Note that vsync_ire is a negative number, so (sync_hz - ire0_hz) is correct
                 self.rf.DecoderParams["hz_ire"] = hz_ire
                 self.rf.DecoderParams["vsync_ire"] = vsync_ire
+                if self.fields_written > 0 and pooled_white is not None:
+                    self._agc_white_last_adopt = readloc
                 return True
 
         return redo
@@ -3658,7 +3721,7 @@ class LDdecode:
             # The AGC level measurement is pure per-field work; any
             # parameter change between here and this field's commit
             # arrives via a redo, which re-runs stage 2.
-            f.precomputed_levels = self.detectLevels(f)
+            f.precomputed_levels = self.detectLevels(f, return_measured=True)
 
         # (the 2T servo measures only a field that knows its mtf_level)
         names = [n for n in self._vits_servo_measures()
