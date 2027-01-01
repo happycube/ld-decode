@@ -3615,11 +3615,16 @@ class LDdecode:
     #: AGC_WHITE_KEEP measured first-field 100 IRE frequencies (Hz) within
     #: AGC_WHITE_MAX_AGE_FIELDS, requiring AGC_WHITE_MIN_SAMPLES before a
     #: white-only adjustment can trigger, and rate-limiting white-only moves
-    #: once committed writing has begun.
+    #: once committed writing has begun.  White uses a wider 2 IRE dead-band
+    #: even during calibration because ire100_hz comes from only 1-3 VBI lines
+    #: (including 85th-percentile Philips code slices, which sit ~1-1.5 IRE
+    #: off solid VITS white and vary with CAV frame-number bits), whereas
+    #: ire0 and sync are medians over ~250-300 lines per field.
     AGC_WHITE_KEEP = 12
     AGC_WHITE_MIN_SAMPLES = 3
     AGC_WHITE_MAX_AGE_FIELDS = 240
     AGC_WHITE_MIN_ADOPT_FIELDS = 100
+    AGC_WHITE_ACCEPTABLE_DIFF = 2.0
 
     def _adjust_agc(self, f, redo):
         if not (self.useAGC and f.isFirstField and f.sync_confidence > 80):
@@ -3666,9 +3671,10 @@ class LDdecode:
         )
 
         acceptable_diff = 2 if self.fields_written else 0.5
+        white_acceptable_diff = max(acceptable_diff, self.AGC_WHITE_ACCEPTABLE_DIFF)
 
         black_sync_moved = max((ire0_diff, sync_ire_diff)) > acceptable_diff
-        white_moved = white_diff > acceptable_diff
+        white_moved = white_diff > white_acceptable_diff
         if white_moved and not black_sync_moved and self.fields_written > 0:
             if (
                 self._agc_white_last_adopt is not None

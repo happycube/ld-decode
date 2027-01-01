@@ -54,6 +54,7 @@ def _make_decoder(monkeypatch, fields_written=0):
         AGC_WHITE_MIN_SAMPLES=LDdecode.AGC_WHITE_MIN_SAMPLES,
         AGC_WHITE_MAX_AGE_FIELDS=LDdecode.AGC_WHITE_MAX_AGE_FIELDS,
         AGC_WHITE_MIN_ADOPT_FIELDS=LDdecode.AGC_WHITE_MIN_ADOPT_FIELDS,
+        AGC_WHITE_ACCEPTABLE_DIFF=LDdecode.AGC_WHITE_ACCEPTABLE_DIFF,
     )
     it.adjust = lambda field, redo=False: LDdecode._adjust_agc(it, field, redo)
     return it
@@ -121,6 +122,17 @@ def test_off_nominal_white_triggers_even_when_black_and_sync_are_nominal(monkeyp
     assert it.adjust(_field(2, -40.0, 0.0, 103.0)) is False
     assert it.adjust(_field(4, -40.0, 0.0, 103.0)) is True
     assert it.rf.hztoire(_ire_hz(103.0)) == pytest.approx(100.0, abs=1e-9)
+
+
+def test_small_code_slice_white_offset_during_calibration_does_not_trigger(monkeypatch):
+    """VBI code slices can sit ~1-1.5 IRE below solid VITS white; during
+    calibration (fields_written=0), white-only moves still use the 2 IRE
+    dead-band so healthy discs are not rescaled onto code-slice bias."""
+    it = _make_decoder(monkeypatch, fields_written=0)
+
+    for idx in range(0, 12, 2):
+        assert it.adjust(_field(idx, -40.0, 0.0, 98.5)) is False
+    assert it.rf.DecoderParams["hz_ire"] == pytest.approx(HZ_IRE_NOM)
 
 
 def test_disc_without_white_references_never_triggers_on_white(monkeypatch):
