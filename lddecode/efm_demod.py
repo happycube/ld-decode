@@ -129,56 +129,104 @@ def decimation_stages(sample_rate_hz, min_rate_hz=MIN_DECIMATED_RATE_HZ):
 
 
 @numba.njit(nogil=True, cache=True)
-def _halfband_chunk(ext, i0, lags, coeffs, out_len):
-    """Polyphase half-band outputs for one chunk (fixed summation order).
+def _halfband_sym(tail, x, i0, sym_lags, sym_coeffs, center_lag, center_coeff, out_len):
+    """Symmetric polyphase half-band outputs for one chunk (fixed summation order).
 
-    ``ext`` is the carried (n_taps-1)-sample tail plus the new samples;
-    outputs are taken at ext positions i0, i0+2, ... using only the filter's
-    non-zero taps.  Each output is an independent fixed-order sum, so the
-    result is bit-identical however the stream was chunked.
+    ``tail`` holds the carried ``(n_taps - 1)`` float64 samples before ``x``;
+    ``x`` may be ``int16`` (stage 0, avoiding a full-chunk float64 copy) or
+    ``float64``.  Outputs at ``i0, i0 + 2, ...`` fold each symmetric tap pair
+    ``(lag, 2*center_lag - lag)`` so only ``(n_nz - 1) // 2 + 1`` multiplies
+    run per output, with a branchless interior loop once the window lies
+    entirely inside ``x``.  Every output uses the same summation order, so
+    results are bit-identical however the stream is chunked.
     """
     y = np.empty(out_len, np.float64)
-    n_nz = len(lags)
-    for m in range(out_len):
+    nt = len(tail)
+    n_pairs = len(sym_lags)
+    max_lag = 2 * center_lag - sym_lags[0] if n_pairs > 0 else center_lag
+
+    # Boundary outputs whose tap window touches the carried tail.
+    m = 0
+    while m < out_len and (i0 + 2 * m) - max_lag < nt:
         base = i0 + 2 * m
-        acc = 0.0
-        for j in range(n_nz):
-            acc += coeffs[j] * ext[base - lags[j]]
+        c_idx = base - center_lag
+        acc = center_coeff * (tail[c_idx] if c_idx < nt else float(x[c_idx - nt]))
+        for j in range(n_pairs):
+            l1 = sym_lags[j]
+            l2 = 2 * center_lag - l1
+            a_idx = base - l1
+            b_idx = base - l2
+            va = tail[a_idx] if a_idx < nt else float(x[a_idx - nt])
+            vb = tail[b_idx] if b_idx < nt else float(x[b_idx - nt])
+            acc += sym_coeffs[j] * (va + vb)
         y[m] = acc
+        m += 1
+
+    # Interior outputs: window lies strictly inside x (zero branches).
+    for k in range(m, out_len):
+        base = i0 + 2 * k - nt
+        acc = center_coeff * float(x[base - center_lag])
+        for j in range(n_pairs):
+            l1 = sym_lags[j]
+            l2 = 2 * center_lag - l1
+            acc += sym_coeffs[j] * (float(x[base - l1]) + float(x[base - l2]))
+        y[k] = acc
     return y
 
 
 class _HalfbandStage:
-    """One streaming decimate-by-two stage (polyphase half-band FIR).
+    """One streaming decimate-by-two stage (symmetric polyphase half-band FIR).
 
-    Only the kept (even absolute index) output samples are computed, using
-    only the filter's non-zero taps.  All indexing is in absolute stream
+    Only the kept (even absolute index) output samples are computed, folding
+    symmetric non-zero tap pairs and reading ``x`` directly without copying
+    it into a concatenated buffer.  All indexing is in absolute stream
     position and the tap summation order is fixed, so the concatenated
     output is bit-identical however the input is chunked.
     """
 
     def __init__(self, taps):
         self.n_taps = len(taps)
-        nonzero = np.flatnonzero(taps != 0.0)
-        self._lags = nonzero
-        self._coeffs = taps[nonzero].copy()
-        self._tail = np.zeros(self.n_taps - 1)
+        self._center_lag = self.n_taps // 2
+        self._center_coeff = float(taps[self._center_lag])
+        sym_lags = np.flatnonzero(taps[: self._center_lag] != 0.0).astype(np.int64)
+        self._sym_lags = sym_lags
+        self._sym_coeffs = taps[sym_lags].astype(np.float64).copy()
+        self._tail = np.zeros(self.n_taps - 1, dtype=np.float64)
         self._abs_pos = 0  # absolute index of the next input sample
 
     def process(self, x):
-        ext = np.concatenate((self._tail, x))
-        # ext[i] is the input sample at absolute index (abs_pos - (n-1) + i);
-        # outputs are valid from i = n-1 and we keep even absolute indices.
-        start_abs = self._abs_pos - (self.n_taps - 1)
-        i0 = self.n_taps - 1
+        nt = self.n_taps - 1
+        n = len(x)
+        # Logical buffer ext = concat(self._tail, x) has length nt + n;
+        # outputs are valid from index nt and we keep even absolute indices.
+        start_abs = self._abs_pos - nt
+        i0 = nt
         if (start_abs + i0) % 2 != 0:
             i0 += 1
-        out_len = (len(ext) - i0 + 1) // 2
-        self._abs_pos += len(x)
-        self._tail = ext[-(self.n_taps - 1) :].copy()
-        if out_len <= 0:
-            return np.zeros(0)
-        return _halfband_chunk(ext, i0, self._lags, self._coeffs, out_len)
+        out_len = (nt + n - i0 + 1) // 2
+        self._abs_pos += n
+        if out_len > 0:
+            y = _halfband_sym(
+                self._tail,
+                x,
+                i0,
+                self._sym_lags,
+                self._sym_coeffs,
+                self._center_lag,
+                self._center_coeff,
+                out_len,
+            )
+        else:
+            y = np.zeros(0, dtype=np.float64)
+        if n >= nt:
+            self._tail = np.asarray(x[n - nt :], dtype=np.float64).copy()
+        elif n > 0:
+            new_tail = np.empty(nt, dtype=np.float64)
+            keep = nt - n
+            new_tail[:keep] = self._tail[n:]
+            new_tail[keep:] = x
+            self._tail = new_tail
+        return y
 
 
 class StreamingDecimator:
@@ -198,12 +246,19 @@ class StreamingDecimator:
 
     def process(self, samples):
         """Filter and decimate one chunk. Returns a fresh float64 array."""
-        x = np.asarray(samples, dtype=np.float64)
+        x = np.asarray(samples)
         if x.size == 0:
-            return np.zeros(0)
+            return np.zeros(0, dtype=np.float64)
+        # Keep int16 contiguous into stage 0 (avoids a full-chunk float64
+        # allocation); normalise all other dtypes to float64 so Numba compiles
+        # only two signatures (int16 and float64).
+        if x.dtype == np.int16 and self.stages > 0:
+            x = np.ascontiguousarray(x)
+        else:
+            x = np.ascontiguousarray(x, dtype=np.float64)
         for stage in self._stage_filters:
             x = stage.process(x)
-        return np.ascontiguousarray(x)
+        return np.ascontiguousarray(x, dtype=np.float64)
 
 
 @numba.njit(nogil=True, cache=True)

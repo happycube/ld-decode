@@ -363,3 +363,16 @@ def test_a_white_bar_outside_spec_falls_back_to_the_nominal_level(rf):
     _, _, ire100_hz = detect_levels(rf, field, 200)
 
     assert ire100_hz == rf.iretohz(100.0)
+
+
+@parametrize_system
+def test_detect_levels_reports_whether_white_was_measured(rf):
+    good = levels_field(rf, white_ire=103.0)
+    _, _, ire100_hz, has_white = detect_levels(rf, good, 200, return_measured=True)
+    assert has_white is True
+    assert ire100_hz == pytest.approx(rf.iretohz(103.0))
+
+    missing = levels_field(rf, white_ire=60.0)
+    _, _, fallback_hz, has_white = detect_levels(rf, missing, 200, return_measured=True)
+    assert has_white is False
+    assert fallback_hz == rf.iretohz(100.0)

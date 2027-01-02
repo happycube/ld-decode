@@ -5,16 +5,21 @@ from collections.abc import Iterable
 import numpy as np
 
 from .filters import inrange
-from .dsp import (carrier_amplitude, nb_mean, nb_median, rms, roundfloat,
-                  tone_sideband_powers)
+from .dsp import (carrier_amplitude, gather_line_segments, measure_line_levels,
+                  nb_mean, nb_median, rms, roundfloat, tone_sideband_powers)
 
 
-def detect_levels(rf, field, output_lines):
+def detect_levels(rf, field, output_lines, *, return_measured=False):
     """Sync, 0 IRE and 100 IRE levels of a field, from HSYNC areas and
     VITS white areas.  A pure per-field measurement (used by the AGC),
-    so it can run wherever the field's data lives."""
-    sync_hzs = []
-    ire0_hzs = []
+    so it can run wherever the field's data lives.
+
+    When ``return_measured`` is True, returns a 4-tuple
+    ``(sync_hz, ire0_hz, ire100_hz, has_white)`` where ``has_white`` is
+    True only when at least one VITS/code-slice white measurement fell
+    inside the 95-110 IRE acceptance window (False when ``ire100_hz``
+    fell back to ``rf.iretohz(100)``).
+    """
     ire100_hzs = []
 
     for wl in (
@@ -29,31 +34,39 @@ def detect_levels(rf, field, output_lines):
         if inrange(freq_ire, 95, 110):
             ire100_hzs.append(freq)
 
-    for line in range(12, output_lines):
-        lsa = field.lineslice(line, 0.25, 4)
-
-        begin_ire0 = rf.SysParams["colorBurstUS"][1]
-        end_ire0 = rf.SysParams["activeVideoUS"][0]
-        lsb = field.lineslice(line, begin_ire0 + 0.25, end_ire0 - begin_ire0 - 0.5)
-
-        # compute wow adjustment
-        thislinelen = (
-            field.linelocs[line + field.lineoffset]
-            - field.linelocs[line + field.lineoffset - 1]
-        )
-        adj = rf.linelen / thislinelen
-
-        if inrange(adj, 0.98, 1.02):
-            sync_hzs.append(nb_median(field.data["video"]["demod_05"][lsa]) / adj)
-            ire0_hzs.append(nb_median(field.data["video"]["demod_05"][lsb]) / adj)
+    begin_ire0 = rf.SysParams["colorBurstUS"][1]
+    end_ire0 = rf.SysParams["activeVideoUS"][0]
+    linelocs = np.asarray(field.linelocs, dtype=np.float64)
+    linecount = (
+        field.linecount
+        if field.linecount is not None
+        else len(linelocs) - 1 - field.lineoffset
+    )
+    sync_med, ire0_med, valid_lines = measure_line_levels(
+        field.data["video"]["demod_05"],
+        linelocs,
+        12,
+        output_lines,
+        field.lineoffset,
+        linecount,
+        float(rf.linelen),
+        float(rf.samplesperline),
+        0.25,
+        4.0,
+        float(begin_ire0 + 0.25),
+        float(end_ire0 - begin_ire0 - 0.5),
+    )
 
     # if any of the levels are missing, use the default levels
     vsync_hz   = rf.iretohz(rf.DecoderParams["vsync_ire"])
 
-    m_synchz   = np.median(sync_hzs)   if len(sync_hzs)   else vsync_hz
-    m_ire0hz   = np.median(ire0_hzs)   if len(ire0_hzs)   else rf.iretohz(0)
-    m_ire100hz = np.median(ire100_hzs) if len(ire100_hzs) else rf.iretohz(100)
+    has_white  = len(ire100_hzs) > 0
+    m_synchz   = sync_med              if valid_lines else vsync_hz
+    m_ire0hz   = ire0_med              if valid_lines else rf.iretohz(0)
+    m_ire100hz = np.median(ire100_hzs) if has_white   else rf.iretohz(100)
 
+    if return_measured:
+        return m_synchz, m_ire0hz, m_ire100hz, has_white
     return m_synchz, m_ire0hz, m_ire100hz
 
 
@@ -319,19 +332,45 @@ def _tone_sideband_ratio(rf, f, window_us, carrier_hz, tone_hz):
     when either sideband does not clear its noise floor."""
     b0, b1 = window_us
     delay = int(rf.delays["video_sync"])
-    segs = []
-    for line in range(*SIDEBAND_LINES):
-        if line + f.lineoffset >= len(f.linelocs):
-            break
-        sl = f.lineslice(line, b0, b1 - b0)
-        start, stop = sl.start - delay, sl.stop - delay
-        if start >= 0 and stop <= len(f.rawdata):
-            segs.append(f.rawdata[start:stop])
-    if not segs:
-        return None
-    n = min(len(s) for s in segs)
-    powers = tone_sideband_powers(
-        np.stack([s[:n] for s in segs]), rf.freq_hz, carrier_hz, tone_hz)
+    rf_linelen = getattr(rf, "linelen", None)
+    samplesperline = getattr(rf, "samplesperline", None)
+    linecount = getattr(f, "linecount", None)
+    if (
+        rf_linelen is not None
+        and samplesperline is not None
+        and linecount is not None
+        and isinstance(f.rawdata, np.ndarray)
+    ):
+        segs_arr = gather_line_segments(
+            f.rawdata,
+            np.asarray(f.linelocs, dtype=np.float64),
+            SIDEBAND_LINES[0],
+            SIDEBAND_LINES[1],
+            int(f.lineoffset),
+            int(linecount + f.lineoffset),
+            float(rf_linelen),
+            float(samplesperline),
+            float(b0),
+            float(b1 - b0),
+            delay,
+        )
+        if segs_arr.shape[0] == 0:
+            return None
+        powers = tone_sideband_powers(segs_arr, rf.freq_hz, carrier_hz, tone_hz)
+    else:
+        segs = []
+        for line in range(*SIDEBAND_LINES):
+            if line + f.lineoffset >= len(f.linelocs):
+                break
+            sl = f.lineslice(line, b0, b1 - b0)
+            start, stop = sl.start - delay, sl.stop - delay
+            if start >= 0 and stop <= len(f.rawdata):
+                segs.append(f.rawdata[start:stop])
+        if not segs:
+            return None
+        n = min(len(s) for s in segs)
+        powers = tone_sideband_powers(
+            np.stack([s[:n] for s in segs]), rf.freq_hz, carrier_hz, tone_hz)
     if powers is None:
         return None
     lower, upper, lower_noise, upper_noise = powers
@@ -940,12 +979,18 @@ def measure_vits_multiburst(field, lines=None):
             # straddling the gap between two packets read a frequency in
             # between, and chained one packet into the next (NTSC FCC's
             # 3.58 and 4.1 MHz fitted as one 4.05 MHz packet across the
-            # gap, 2 dB low).
-            if groups and abs(f - np.median(groups[-1][0])) < 0.3e6:
-                groups[-1][0].append(f)
-                groups[-1][2].append(i0)
-            else:
-                groups.append(([f], a, [i0]))
+            # gap, 2 dB low).  cands is sorted in ascending f, so g is
+            # already sorted and its median is O(1).
+            if groups:
+                g = groups[-1][0]
+                m = len(g)
+                mid = m >> 1
+                med = g[mid] if (m & 1) else 0.5 * (g[mid - 1] + g[mid])
+                if abs(f - med) < 0.3e6:
+                    g.append(f)
+                    groups[-1][2].append(i0)
+                    continue
+            groups.append(([f], a, [i0]))
         # A group's windows split where they stop being contiguous along
         # the line: one frequency can occur twice (NTC-7's subcarrier
         # packet and its chrominance bars).

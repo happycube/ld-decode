@@ -633,6 +633,44 @@ def test_the_output_unit_wrapper_accepts_bytes():
     assert np.array_equal(from_bytes, from_array)
 
 
+@pytest.mark.parametrize(
+    "slope, phase, luma_gain",
+    [
+        (DOMESDAY_SLOPE, 0.0, 1.0),
+        (DOMESDAY_SLOPE, DOMESDAY_PHASE, 1.0),
+        (DOMESDAY_SLOPE, DOMESDAY_PHASE, 0.97),
+    ],
+)
+def test_fused_u16_and_hz_wrappers_match_core_corrector(slope, phase, luma_gain):
+    hz = composite_hz(
+        LEVELS,
+        ZONE,
+        lambda l: 20.0 * (1 + DOMESDAY_SLOPE * l),
+        lambda l: np.deg2rad(DOMESDAY_PHASE * l),
+    ).astype(np.float32)
+    ire_hz = (hz.astype(np.float64) - IRE0) / HZ_IRE
+    expected_hz = (
+        field_module._correct_chroma_vs_luma(ire_hz, OUTFREQ, slope, phase, luma_gain)
+        * HZ_IRE
+        + IRE0
+    ).astype(np.float32)
+    got_hz = apply_chroma_dg_correction(hz, rf_stub(), slope, phase, luma_gain)
+    np.testing.assert_allclose(got_hz, expected_hz, rtol=0, atol=2.0)
+
+    picture, field = output_field_stub(ire_hz)
+    ire_u16 = field.output_to_ire(picture.astype(np.float64))
+    ref_ire = field_module._correct_chroma_vs_luma(ire_u16, OUTFREQ, slope, phase, luma_gain)
+    expected_u16 = np.clip(
+        (ref_ire - field.rf.DecoderParams["vsync_ire"]) * field.out_scale
+        + field.rf.SysParams["outputZero"]
+        + 0.5,
+        0,
+        65535,
+    ).astype(np.uint16)
+    got_u16 = apply_chroma_dg_correction_output(picture, field, slope, phase, luma_gain)
+    assert np.abs(got_u16.astype(np.int32) - expected_u16.astype(np.int32)).max() <= 1
+
+
 # ---------------------------------------------------------------------------
 # The phase servo
 # ---------------------------------------------------------------------------

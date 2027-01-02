@@ -46,3 +46,9 @@ def test_the_bookkeeping_curve_does_not_depend_on_the_top_frequency():
         assert applied_eq_db(ANCHORS, f) == pytest.approx(
             float(video_eq_db(ANCHORS, f, TOP)), abs=1e-12)
     assert applied_eq_db((), 2e6) == 0.0
+
+
+def test_applied_eq_db_accepts_lists_and_tuples_identically():
+    list_anchors = [list(pair) for pair in ANCHORS]
+    for f in (1.25e6, 2.0e6, 2.4e6, 3.0e6, 4.0e6):
+        assert applied_eq_db(list_anchors, f) == applied_eq_db(ANCHORS, f)

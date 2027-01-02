@@ -172,7 +172,7 @@ def build_parser():
         type=int,
         default=0,
         help="worker threads for block demodulation "
-             "(0 = auto (default): min(physical cores - 2, 10); 1 = serial)",
+             "(0 = auto (default): min(physical cores - 2, 4); 1 = serial)",
     )
     parser.add_argument(
         "--demod-threads-only",
@@ -610,12 +610,13 @@ def build_options(args, core_count=None):
     threads = args.threads
     if threads == 0:
         # auto (the default): leave 2 cores for the OS / main decode loop,
-        # capped at 10 (diminishing returns past that on the shared read
-        # path).  Physical cores, not SMT threads: the workers are
-        # FFT-bound and two of them on one core's siblings run at about
-        # half speed each, so an 8-core/16-thread box decodes faster with
-        # 6 workers than with 10.
-        threads = min(max((core_count or physical_cpu_count)() - 2, 1), 10)
+        # capped at 4 (each worker process holds its own transform plans and
+        # per-block working set in shared L3 cache, so throughput plateaus or
+        # regresses past 4 workers on typical desktop/server LLCs; pass -t N
+        # explicitly to use more).  Physical cores, not SMT threads: the
+        # workers are FFT-bound and two of them on one core's siblings run at
+        # about half speed each.
+        threads = min(max((core_count or physical_cpu_count)() - 2, 1), 4)
 
     extra_options = {
         "threads": threads,

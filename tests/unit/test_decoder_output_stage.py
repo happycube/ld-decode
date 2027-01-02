@@ -170,19 +170,25 @@ def test_cvbs_output_leaves_the_picture_to_the_writer(corrector):
 
 
 def test_cvbs_output_does_not_send_the_correction_to_the_field_jobs():
-    """The other half of the same rule: with the CVBS writer on, the field
-    jobs are told no chroma DG at all, so a worker leaves the TBC picture it
-    downscales uncorrected and the correction happens once, on the 4fsc
-    lattice the decode is actually writing (downscale_cvbs)."""
+    """PAL CVBS resamples onto a non-orthogonal 4fsc lattice and applies
+    chroma DG once in downscale_cvbs, so field jobs receive None; NTSC CVBS
+    uses the line-locked TBC picture directly, so field jobs can apply the
+    correction in parallel."""
     it = types.SimpleNamespace(
         output_cvbs=True,
-        rf=types.SimpleNamespace(DecoderParams={
-            "chroma_dg_slope": 0.002, "chroma_dg_phase": 0.04}),
+        rf=types.SimpleNamespace(
+            system="PAL",
+            DecoderParams={"chroma_dg_slope": 0.002, "chroma_dg_phase": 0.04},
+        ),
     )
 
     assert LDdecode._engine_chroma_dg(it) is None
 
+    it.rf.system = "NTSC"
+    assert LDdecode._engine_chroma_dg(it) == (0.002, 0.04, 1.0)
+
     it.output_cvbs = False
+    it.rf.system = "PAL"
     assert LDdecode._engine_chroma_dg(it) == (0.002, 0.04, 1.0)
 
 

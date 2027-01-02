@@ -95,8 +95,10 @@ def test_mtf_response_returns_the_power_it_replaced():
     rf = StubDecoder(mtf)
     nrf = len(mtf) // 2 + 1
     for level in (1.13, 0.62, -0.4, 0.0):
-        expected = (np.asarray(mtf) ** level)[:nrf]
-        np.testing.assert_array_equal(rf.mtf_response(level), expected)
+        expected = (np.asarray(mtf) ** level)[:nrf].astype(np.float32)
+        got = rf.mtf_response(level)
+        assert got.dtype == np.float32
+        np.testing.assert_array_equal(got, expected)
 
 
 def test_mtf_response_holds_only_the_current_level():
@@ -188,3 +190,19 @@ def test_pal_audio_notch_leaves_the_video_filter_alone():
 
     np.testing.assert_array_equal(rf.Filters["RFVideo"], rfvideo)
     np.testing.assert_array_equal(rf.Filters["FcutPAL"], notch)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("with_carriers", [False, True])
+def test_pal_audio_carriers_present_matches_direct_bandpower(dtype, with_carriers):
+    rf = RFDecode(system="PAL")
+    rng = np.random.default_rng(77)
+    signal = rng.normal(0.0, 100.0, rf.blocklen).astype(dtype)
+    if with_carriers:
+        n = np.arange(rf.blocklen, dtype=np.float64)
+        for freq in (rf.SysParams["audio_lfreq"], rf.SysParams["audio_rfreq"]):
+            signal += (500.0 * np.cos(2 * np.pi * freq / rf.freq_hz * n)).astype(dtype)
+    spec = np.fft.rfft(signal).astype(
+        np.complex64 if dtype is np.float32 else np.complex128
+    )
+    assert rf.pal_audio_carriers_present(spec) is with_carriers

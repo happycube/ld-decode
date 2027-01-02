@@ -17,6 +17,7 @@ import sys
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import lru_cache
 from textwrap import dedent
 
 import numpy as np
@@ -29,7 +30,7 @@ from .profiling import profile
 from .rfdecode import RFDecode
 from .field import (CHROMA_DG_ANCHOR_IRE, Field, FieldAnchor, FieldNTSC,
                     FieldPAL, chroma_dg_output_picture, field_output_view)
-from .parallel import OrderedOutputLane
+from .parallel import OrderedOutputLane, WorkerBlockLRU
 from .cvbs import parse_build_version
 from .fileio import ldf_pipe
 from .filters import inrange
@@ -50,6 +51,12 @@ from .dsp import (FieldInfo, compute_mtf, concatenate_blocks, nb_abs,
                   video_eq_db)
 
 
+@lru_cache(maxsize=512)
+def _applied_eq_db_cached(applied_eq, freq_hz):
+    top = max(applied_eq[-1][0] + 1.0e6, freq_hz)
+    return float(video_eq_db(applied_eq, freq_hz, top))
+
+
 def applied_eq_db(applied_eq, freq_hz):
     """dB the video EQ described by the anchors applied_eq gave at freq_hz.
 
@@ -60,8 +67,9 @@ def applied_eq_db(applied_eq, freq_hz):
     """
     if not applied_eq:
         return 0.0
-    top = max(applied_eq[-1][0] + 1.0e6, freq_hz)
-    return float(video_eq_db(applied_eq, freq_hz, top))
+    if not isinstance(applied_eq, tuple):
+        applied_eq = tuple((float(f), float(g)) for f, g in applied_eq)
+    return _applied_eq_db_cached(applied_eq, float(freq_hz))
 
 
 def pool_reading(pool, entry, keep):
@@ -717,6 +725,11 @@ class LDdecode:
         #: first real adoption is still applied as one (with a redo).
         self._veq_held = False
         self.useAGC = extra_options.get("useAGC", True)
+        # Pooled measured white-level frequencies (readloc, ire100_hz) for
+        # _adjust_agc so a bad or missing initial white reading is corrected
+        # without letting single-field code-slice noise cause mid-decode redos.
+        self._agc_white_samples = []
+        self._agc_white_last_adopt = None
         self.wow_level_adjust_smoothing = extra_options.get("wow_level_adjust_smoothing", 0)
         self.wow_interpolation_method = extra_options.get("wow_interpolation_method", "linear")
 
@@ -807,6 +820,10 @@ class LDdecode:
             getattr(self.rf, "rf_echo_cancel", False)
             and not getattr(self.rf, "_echo_manual", False)
         )
+        # Small LRU for inline/serial demod_read so consecutive field windows
+        # reuse their ~5-7 overlapping blocks (matching worker processes'
+        # WorkerBlockLRU).  Disabled under auto echo-cancel, which is stateful.
+        self._serial_block_lru = None if self._auto_echo else WorkerBlockLRU(capacity=8)
         self.block_cache = None
         if self.numthreads > 1 and not self._auto_echo:
             from .parallel import DemodBlockCache
@@ -3017,11 +3034,13 @@ class LDdecode:
         return True
 
     @profile
-    def detectLevels(self, field):
+    def detectLevels(self, field, *, return_measured=False):
         # Returns sync level, 0IRE, and 100IRE levels of a field
         # computed from HSYNC areas and VITS
 
-        return detect_levels(self.rf, field, self.output_lines)
+        return detect_levels(
+            self.rf, field, self.output_lines, return_measured=return_measured
+        )
 
     def AC3demodulate(self, f):
         # f.rawdata covers the file sample range [block_start, block_start
@@ -3115,6 +3134,7 @@ class LDdecode:
         if self.cvbs_writer is None:
             picture = self._output_picture(picture, view)
         else:
+            view.dg_speculation_tolerance = self.dg_speculation_tolerance
             self._pair_cvbs_view(view)
 
         front_pool = getattr(self, "_efm_front_pool", None)
@@ -3357,35 +3377,46 @@ class LDdecode:
                 brange, MTF,
                 self.rf.DecoderParams.get("inverse_mtf_strength", 0.0),
                 self.rf.DecoderParams.get("video_eq_auto"))
-        elif self.block_cache is not None:
-            # Inline demod on this thread (field-job repair/redo path and
-            # warm-up with -t).  The raw window is read as ONE span under
-            # the shared reader lock: per-block reads would each queue
-            # behind the job dispatcher's large span reads and starve
-            # this thread for seconds.
+        else:
+            # Inline/serial demod: read the raw window as ONE contiguous span
+            # (taking the shared reader lock when a block cache exists so
+            # reads never queue behind the job dispatcher) and reuse overlapping
+            # blocks across consecutive fields via _serial_block_lru.
             span_begin = brange.start * blocksize
             span_len = (brange.stop - 1 - brange.start) * blocksize + self.rf.blocklen
-            with self.block_cache.read_lock:
+            if self.block_cache is not None:
+                with self.block_cache.read_lock:
+                    span = self.freader(self.infile, span_begin, span_len)
+            else:
                 span = self.freader(self.infile, span_begin, span_len)
 
             if span is None or len(span) < span_len:
                 blockdata = None
             else:
-                blockdata = []
-                for b in brange:
-                    off = (b - brange.start) * blocksize
-                    rawinput = span[off : off + self.rf.blocklen]
-                    blockdata.append(
-                        (rawinput, self._demod_raw_block(rawinput, MTF))
-                    )
-        else:
-            blockdata = []
-            for b in brange:
-                rawinput = self._read_raw_block(b)
-                if rawinput is None:
-                    blockdata = None
-                    break
-                blockdata.append((rawinput, self._demod_raw_block(rawinput, MTF)))
+                lru = getattr(self, "_serial_block_lru", None)
+                if lru is not None:
+                    dp = self.rf.DecoderParams
+                    veq = dp.get("video_eq_auto")
+                    imtf = dp.get("inverse_mtf_strength", 0.0)
+                    veq_key = tuple(veq) if veq else None
+                    setupcount = getattr(self.rf, "setupcount", 0)
+                    blockdata = []
+                    for b in brange:
+                        off = (b - brange.start) * blocksize
+                        rawinput = span[off : off + self.rf.blocklen]
+                        key = (b, MTF, imtf, veq_key, setupcount)
+                        demod = lru.get(
+                            key, lambda r=rawinput: self._demod_raw_block(r, MTF)
+                        )
+                        blockdata.append((rawinput, demod))
+                else:
+                    blockdata = []
+                    for b in brange:
+                        off = (b - brange.start) * blocksize
+                        rawinput = span[off : off + self.rf.blocklen]
+                        blockdata.append(
+                            (rawinput, self._demod_raw_block(rawinput, MTF))
+                        )
 
         truncated = False
         if blockdata is None:
@@ -3427,6 +3458,13 @@ class LDdecode:
         vertical sync it needs, are all in the file.  Every path reads
         the tail here, block by block, so a serial and a threaded decode
         see the same window."""
+        lru = getattr(self, "_serial_block_lru", None)
+        if lru is not None:
+            dp = self.rf.DecoderParams
+            veq = dp.get("video_eq_auto")
+            imtf = dp.get("inverse_mtf_strength", 0.0)
+            veq_key = tuple(veq) if veq else None
+            setupcount = getattr(self.rf, "setupcount", 0)
         blockdata = []
         for b in brange:
             if self.block_cache is not None:
@@ -3436,7 +3474,14 @@ class LDdecode:
                 rawinput = self._read_raw_block(b)
             if rawinput is None:
                 break
-            blockdata.append((rawinput, self._demod_raw_block(rawinput, MTF)))
+            if lru is not None:
+                key = (b, MTF, imtf, veq_key, setupcount)
+                demod = lru.get(
+                    key, lambda r=rawinput: self._demod_raw_block(r, MTF)
+                )
+            else:
+                demod = self._demod_raw_block(rawinput, MTF)
+            blockdata.append((rawinput, demod))
 
         if len(blockdata) * self.demod_blocksize < self.rf.linelen * self.output_lines:
             return None
@@ -3604,25 +3649,85 @@ class LDdecode:
 
         return f, offset
 
+    #: Pooled AGC white-level tracking (_adjust_agc): keeps the newest
+    #: AGC_WHITE_KEEP measured first-field 100 IRE frequencies (Hz) within
+    #: AGC_WHITE_MAX_AGE_FIELDS, requiring AGC_WHITE_MIN_SAMPLES before a
+    #: white-only adjustment can trigger, and rate-limiting white-only moves
+    #: once committed writing has begun.  White uses a wider 2 IRE dead-band
+    #: even during calibration because ire100_hz comes from only 1-3 VBI lines
+    #: (including 85th-percentile Philips code slices, which sit ~1-1.5 IRE
+    #: off solid VITS white and vary with CAV frame-number bits), whereas
+    #: ire0 and sync are medians over ~250-300 lines per field.
+    AGC_WHITE_KEEP = 12
+    AGC_WHITE_MIN_SAMPLES = 3
+    AGC_WHITE_MAX_AGE_FIELDS = 240
+    AGC_WHITE_MIN_ADOPT_FIELDS = 100
+    AGC_WHITE_ACCEPTABLE_DIFF = 2.0
+
     def _adjust_agc(self, f, redo):
         if not (self.useAGC and f.isFirstField and f.sync_confidence > 80):
             return redo
 
         precomputed = getattr(f, "precomputed_levels", None)
-        sync_hz, ire0_hz, ire100_hz = (
-            precomputed if precomputed is not None else self.detectLevels(f)
+        levels = (
+            precomputed
+            if precomputed is not None
+            else self.detectLevels(f, return_measured=True)
+        )
+        if len(levels) == 4:
+            sync_hz, ire0_hz, ire100_hz, has_white = levels
+        else:
+            sync_hz, ire0_hz, ire100_hz = levels
+            has_white = True
+
+        readloc = getattr(f, "readloc", 0)
+        if has_white:
+            self._agc_white_samples = pool_reading(
+                self._agc_white_samples,
+                (readloc, float(ire100_hz)),
+                self.AGC_WHITE_KEEP,
+            )
+        bpf = getattr(self, "bytes_per_field", 0)
+        if bpf > 0 and self._agc_white_samples:
+            horizon = readloc - self.AGC_WHITE_MAX_AGE_FIELDS * bpf
+            self._agc_white_samples = [
+                x for x in self._agc_white_samples if x[0] >= horizon
+            ]
+
+        pooled_white = (
+            float(np.median([hz for _, hz in self._agc_white_samples]))
+            if len(self._agc_white_samples) >= self.AGC_WHITE_MIN_SAMPLES
+            else None
         )
 
         sync_ire_diff = nb_abs(self.rf.hztoire(sync_hz) - self.rf.DecoderParams["vsync_ire"])
         ire0_diff = nb_abs(self.rf.hztoire(ire0_hz))
+        white_diff = (
+            nb_abs(self.rf.hztoire(pooled_white) - 100.0)
+            if pooled_white is not None
+            else 0.0
+        )
 
         acceptable_diff = 2 if self.fields_written else 0.5
+        white_acceptable_diff = max(acceptable_diff, self.AGC_WHITE_ACCEPTABLE_DIFF)
 
-        if max((ire0_diff, sync_ire_diff)) > acceptable_diff:
-            hz_ire = (ire100_hz - ire0_hz) / 100
-            vsync_ire = (sync_hz - ire0_hz) / hz_ire
+        black_sync_moved = max((ire0_diff, sync_ire_diff)) > acceptable_diff
+        white_moved = white_diff > white_acceptable_diff
+        if white_moved and not black_sync_moved and self.fields_written > 0:
+            if (
+                self._agc_white_last_adopt is not None
+                and bpf > 0
+                and (readloc - self._agc_white_last_adopt)
+                < self.AGC_WHITE_MIN_ADOPT_FIELDS * bpf
+            ):
+                white_moved = False
 
-            if vsync_ire > -20:
+        if black_sync_moved or white_moved:
+            target_white_hz = pooled_white if pooled_white is not None else ire100_hz
+            hz_ire = (target_white_hz - ire0_hz) / 100
+            vsync_ire = (sync_hz - ire0_hz) / hz_ire if hz_ire > 0 else 0.0
+
+            if hz_ire <= 0 or vsync_ire > -20:
                 logs.logger.warning(
                     f"At field #{len(self.fieldinfo)}, Auto-level detection malfunction "
                     f"(vsync IRE computed at {np.round(vsync_ire, 2)}, nominal ~= -40), "
@@ -3633,6 +3738,8 @@ class LDdecode:
                 # Note that vsync_ire is a negative number, so (sync_hz - ire0_hz) is correct
                 self.rf.DecoderParams["hz_ire"] = hz_ire
                 self.rf.DecoderParams["vsync_ire"] = vsync_ire
+                if self.fields_written > 0 and pooled_white is not None:
+                    self._agc_white_last_adopt = readloc
                 return True
 
         return redo
@@ -3658,7 +3765,7 @@ class LDdecode:
             # The AGC level measurement is pure per-field work; any
             # parameter change between here and this field's commit
             # arrives via a redo, which re-runs stage 2.
-            f.precomputed_levels = self.detectLevels(f)
+            f.precomputed_levels = self.detectLevels(f, return_measured=True)
 
         # (the 2T servo measures only a field that knows its mtf_level)
         names = [n for n in self._vits_servo_measures()
@@ -4508,9 +4615,12 @@ class LDdecode:
 
     def _engine_chroma_dg(self):
         """The chroma DG (slope, phase) and VITS white-level gain field jobs
-        should correct the TBC picture under - None for CVBS output, whose
-        writer applies the correction itself on the 4fsc lattice."""
-        if self.output_cvbs:
+        should correct the output picture under - None for PAL CVBS output,
+        whose writer resamples onto the non-orthogonal 4fsc lattice and
+        applies the correction in downscale_cvbs.  NTSC CVBS uses the
+        line-locked 4fsc TBC picture directly, so field workers can apply
+        the correction in parallel."""
+        if self.output_cvbs and getattr(self.rf, "system", "PAL") == "PAL":
             return None
         return (
             float(self.rf.DecoderParams.get("chroma_dg_slope", 0.0)),

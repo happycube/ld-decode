@@ -3,6 +3,7 @@
 Originally split out of utils.py, which now only re-exports it.
 """
 
+from functools import lru_cache
 import math
 from math import tau
 
@@ -161,7 +162,7 @@ def scale_field(
 
         start = coord_int - half_taps_m1
 
-        result = 0.0
+        result = np.float32(0.0)
         for t in range(sinc_tap_count):
             ws = w_start[t]
             result += buf[start + t] * (ws + phase_alpha * (w_end[t] - ws))
@@ -212,7 +213,7 @@ def scale_positions(buf, dsout, pixel_locs, wowfactors, sinc_lut,
 
         start = coord_int - half_taps_m1
 
-        result = 0.0
+        result = np.float32(0.0)
         for t in range(sinc_tap_count):
             ws = w_start[t]
             result += buf[start + t] * (ws + phase_alpha * (w_end[t] - ws))
@@ -290,7 +291,7 @@ def scale_spline(buf, dsout, out_start, xq, breaks, coeffs, sinc_lut,
 
             start = coord_int - half_taps_m1
 
-            result = 0.0
+            result = np.float32(0.0)
             for t in range(sinc_tap_count):
                 ws = w_start[t]
                 result += buf[start + t] * (ws + phase_alpha * (w_end[t] - ws))
@@ -352,8 +353,8 @@ def scale_spline_pair(buf, image, dsout, dsclean, out_start, xq, breaks,
 
             start = coord_int - half_taps_m1
 
-            result = 0.0
-            clean = 0.0
+            result = np.float32(0.0)
+            clean = np.float32(0.0)
             for t in range(sinc_tap_count):
                 ws = w_start[t]
                 w = ws + phase_alpha * (w_end[t] - ws)
@@ -496,9 +497,24 @@ def readout_cutoff_from_tilt(ratio, f_lo, f_hi,
     if not np.isfinite(ratio) or ratio <= 1.0:
         return None
 
+    _, otf = readout_otf_table(rim_intensity)
+    n_m1 = len(otf) - 1
+    af_lo = abs(float(f_lo))
+    af_hi = abs(float(f_hi))
+
+    def otf_at(af, fc):
+        u = af / fc
+        if u >= 1.0:
+            return 0.0
+        pos = u * n_m1
+        idx = int(pos)
+        if idx >= n_m1:
+            return float(otf[n_m1])
+        return float(otf[idx] + (pos - idx) * (otf[idx + 1] - otf[idx]))
+
     def tilt(fc):
-        return readout_otf(f_lo, fc, rim_intensity) / max(
-            readout_otf(f_hi, fc, rim_intensity), 1e-12)
+        h_hi = otf_at(af_hi, fc)
+        return otf_at(af_lo, fc) / (h_hi if h_hi > 1e-12 else 1e-12)
 
     lo, hi = f_hi * 1.0001, f_hi * 50.0
     if tilt(hi) > ratio or tilt(lo) < ratio:
@@ -589,6 +605,87 @@ def carrier_amplitude(segment, fs_hz, lo_hz=5e6, hi_hz=12e6):
     return (m * m - v) ** 0.25
 
 
+@lru_cache(maxsize=64)
+def _sideband_basis(n, fs_hz, carrier_hz, tone_hz, probe_hz):
+    """Real and imaginary halves of the 6-frequency Hann-windowed DFT basis
+    used by ``tone_sideband_powers``, as contiguous ``(n, 6)`` float64 arrays."""
+    w = np.hanning(n)
+    t = np.arange(n, dtype=np.float64) / fs_hz
+    lo, hi = carrier_hz - tone_hz, carrier_hz + tone_hz
+    freqs = np.array([lo, hi, lo - probe_hz, lo + probe_hz,
+                      hi - probe_hz, hi + probe_hz], dtype=np.float64)
+    basis = w * np.exp(-2j * np.pi * freqs[:, None] * t) * (2.0 / w.sum())
+    return (
+        np.ascontiguousarray(basis.T.real),
+        np.ascontiguousarray(basis.T.imag),
+    )
+
+
+@njit(cache=True, nogil=True)
+def gather_line_segments(
+    rawdata,
+    linelocs,
+    start_line,
+    end_line,
+    lineoffset,
+    limit_line,
+    rf_linelen,
+    samplesperline,
+    b0_us,
+    len_us,
+    delay,
+):
+    """Extract fixed-width raw RF segments across ``[start_line, end_line)``
+    matching ``Field.lineslice(line, b0_us, len_us)`` shifted back by ``delay``.
+
+    Returns a contiguous ``(count, min_len)`` float64 array (or ``(0, 0)`` if
+    no line fits within ``rawdata``).
+    """
+    n_ll = linelocs.shape[0]
+    raw_len = rawdata.shape[0]
+    max_n = end_line - start_line
+    if max_n <= 0 or n_ll < 2:
+        return np.empty((0, 0), dtype=np.float64)
+
+    starts = np.empty(max_n, dtype=np.int64)
+    count = 0
+    min_len = raw_len + 1
+    len_px = len_us * samplesperline * rf_linelen
+
+    for line in range(start_line, end_line):
+        line_adj = line + lineoffset
+        if line_adj >= n_ll:
+            break
+        if line_adj >= limit_line or line_adj + 1 >= n_ll:
+            ll = linelocs[line_adj] - linelocs[line_adj - 1] if line_adj > 0 else rf_linelen
+        elif line_adj > 0:
+            ll = (linelocs[line_adj + 1] - linelocs[line_adj - 1]) * 0.5
+        else:
+            ll = linelocs[1] - linelocs[0]
+        if ll <= 0.0:
+            ll = rf_linelen
+
+        begin = linelocs[line_adj] + b0_us * samplesperline * ll
+        start = int(begin) - delay
+        stop = int(begin + len_px + 1.0) - delay
+        if start >= 0 and stop <= raw_len and stop > start:
+            seg_len = stop - start
+            starts[count] = start
+            count += 1
+            if seg_len < min_len:
+                min_len = seg_len
+
+    if count == 0 or min_len <= 0:
+        return np.empty((0, 0), dtype=np.float64)
+
+    out = np.empty((count, min_len), dtype=np.float64)
+    for k in range(count):
+        s = starts[k]
+        for j in range(min_len):
+            out[k, j] = np.float64(rawdata[s + j])
+    return out
+
+
 def tone_sideband_powers(segments, fs_hz, carrier_hz, tone_hz,
                          probe_hz=1.0e6):
     """The mean powers of the first lower and upper FM sidebands of a tone,
@@ -609,14 +706,12 @@ def tone_sideband_powers(segments, fs_hz, carrier_hz, tone_hz,
     if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] < 16:
         return None
     x = x - x.mean(axis=1, keepdims=True)
-    n = x.shape[1]
-    w = np.hanning(n)
-    t = np.arange(n) / fs_hz
-    lo, hi = carrier_hz - tone_hz, carrier_hz + tone_hz
-    freqs = np.array([lo, hi, lo - probe_hz, lo + probe_hz,
-                      hi - probe_hz, hi + probe_hz])
-    basis = w * np.exp(-2j * np.pi * freqs[:, None] * t) * (2.0 / w.sum())
-    p = np.mean(np.abs(x @ basis.T) ** 2, axis=0)
+    br, bi = _sideband_basis(
+        x.shape[1], float(fs_hz), float(carrier_hz), float(tone_hz), float(probe_hz)
+    )
+    xr = x @ br
+    xi = x @ bi
+    p = np.mean(xr * xr + xi * xi, axis=0)
     noise_lo, noise_hi = 0.5 * (p[2] + p[3]), 0.5 * (p[4] + p[5])
     return (float(p[0] - noise_lo), float(p[1] - noise_hi),
             float(noise_lo), float(noise_hi))
@@ -850,12 +945,14 @@ def angular_mean_helper(x, cycle_len=1.0, zero_base=True):
         naive computation could be changed to rotate around 0.5,
         that breaks down when things are out of phase...)
     """
-    x2 = x - x.astype(np.int32)  # not strictly necessary but slightly more precise
-
-    # refer to https://en.wikipedia.org/wiki/Mean_of_circular_quantities
-    angles = [np.e ** (1j * f * np.pi * 2 / cycle_len) for f in x2]
-
-    return angles
+    n = len(x)
+    out = np.empty(n, dtype=np.complex128)
+    scale = (np.pi * 2.0) / cycle_len
+    for i in range(n):
+        f = x[i] - np.int32(x[i])  # not strictly necessary but slightly more precise
+        # refer to https://en.wikipedia.org/wiki/Mean_of_circular_quantities
+        out[i] = np.exp(1j * f * scale)
+    return out
 
 
 @njit(cache=True)
@@ -1130,7 +1227,9 @@ def refine_hsync_zcs(
 
 
 @njit(cache=True, nogil=True)
-def refine_pilot_zcs(demod_pilot, linelocs, n, length_px, freq, linelen, pilot_mhz):
+def refine_pilot_zcs(
+    demod_pilot, linelocs, n, length_px, freq, linelen, pilot_mhz, lineoffset=0
+):
     zcs = np.empty(n, dtype=np.float64)
     plen = np.empty(n, dtype=np.float64)
     prev = 0.0
@@ -1144,10 +1243,10 @@ def refine_pilot_zcs(demod_pilot, linelocs, n, length_px, freq, linelen, pilot_m
         pl = (adjfreq / pilot_mhz) / 2
         plen[l] = pl
 
-        begin = linelocs[l]
+        begin = linelocs[l + lineoffset]
         start = int(begin)
         stop = int(begin + length_px + 1)
-        lsoffset = begin - start
+        lsoffset = linelocs[l] - start
 
         pilots = demod_pilot[start:stop]
 
@@ -1169,6 +1268,69 @@ def refine_pilot_zcs(demod_pilot, linelocs, n, length_px, freq, linelen, pilot_m
         prev = zcs[l]
 
     return zcs, plen
+
+
+@njit(cache=True, nogil=True)
+def measure_line_levels(
+    demod_05,
+    linelocs,
+    start_line,
+    output_lines,
+    lineoffset,
+    linecount,
+    rf_linelen,
+    samplesperline,
+    sync_begin_us,
+    sync_len_us,
+    ire0_begin_us,
+    ire0_len_us,
+):
+    """Per-line sync tip and back-porch (0 IRE) median frequencies with wow
+    correction, returning ``(sync_median_hz, ire0_median_hz, valid_lines)``."""
+    max_n = output_lines - start_line
+    if max_n <= 0:
+        return 0.0, 0.0, 0
+
+    sync_hzs = np.empty(max_n, dtype=np.float64)
+    ire0_hzs = np.empty(max_n, dtype=np.float64)
+    count = 0
+    sync_len_px = sync_len_us * samplesperline * rf_linelen
+    ire0_len_px = ire0_len_us * samplesperline * rf_linelen
+    limit_line = linecount + lineoffset
+
+    for line in range(start_line, output_lines):
+        line_adj = line + lineoffset
+        thislinelen = linelocs[line_adj] - linelocs[line_adj - 1]
+        if thislinelen <= 0.0:
+            continue
+        adj = rf_linelen / thislinelen
+        if 0.98 <= adj <= 1.02:
+            if line_adj >= limit_line:
+                ll = thislinelen
+            elif line_adj > 0:
+                ll = (linelocs[line_adj + 1] - linelocs[line_adj - 1]) * 0.5
+            else:
+                ll = linelocs[1] - linelocs[0]
+            if ll <= 0.0:
+                ll = rf_linelen
+            lfreq = samplesperline * ll
+
+            base = linelocs[line_adj]
+            a_begin = base + sync_begin_us * lfreq
+            a0 = int(a_begin)
+            a1 = int(a_begin + sync_len_px + 1.0)
+            b_begin = base + ire0_begin_us * lfreq
+            b0 = int(b_begin)
+            b1 = int(b_begin + ire0_len_px + 1.0)
+
+            sync_hzs[count] = np.median(demod_05[a0:a1]) / adj
+            ire0_hzs[count] = np.median(demod_05[b0:b1]) / adj
+            count += 1
+
+    if count == 0:
+        return 0.0, 0.0, 0
+
+    return float(np.median(sync_hzs[:count])), float(np.median(ire0_hzs[:count])), count
 
 
 # ---------------------------------------------------------------------------
@@ -1265,6 +1427,327 @@ def scale_luma_above_blanking(out, ire, chroma, gain):
         level = ire[i] - chroma[i]
         if level > 0.0:
             out[i] += g * level
+
+
+@njit(cache=True, nogil=True)
+def u16_to_padded_ire32(samples, padded_len, guard, inv_out_scale, out_zero, vsync_ire):
+    """Convert uint16 TBC samples to periodically padded float32 IRE in one pass."""
+    n = samples.shape[0]
+    padded = np.empty(padded_len, dtype=np.float32)
+    for i in range(guard):
+        padded[i] = np.float32(
+            (np.float64(samples[n - guard + i]) - out_zero) * inv_out_scale + vsync_ire
+        )
+    for i in range(n):
+        padded[guard + i] = np.float32(
+            (np.float64(samples[i]) - out_zero) * inv_out_scale + vsync_ire
+        )
+    rem = padded_len - n - guard
+    for i in range(rem):
+        padded[guard + n + i] = np.float32(
+            (np.float64(samples[i % n]) - out_zero) * inv_out_scale + vsync_ire
+        )
+    return padded
+
+
+@njit(cache=True, nogil=True)
+def hz_to_padded_ire32(hz_samples, padded_len, guard, ire0, inv_hz_ire):
+    """Convert Hz samples to periodically padded float32 IRE in one pass."""
+    n = hz_samples.shape[0]
+    padded = np.empty(padded_len, dtype=np.float32)
+    for i in range(guard):
+        padded[i] = np.float32((np.float64(hz_samples[n - guard + i]) - ire0) * inv_hz_ire)
+    for i in range(n):
+        padded[guard + i] = np.float32((np.float64(hz_samples[i]) - ire0) * inv_hz_ire)
+    rem = padded_len - n - guard
+    for i in range(rem):
+        padded[guard + n + i] = np.float32((np.float64(hz_samples[i % n]) - ire0) * inv_hz_ire)
+    return padded
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def clip_luma_rotation(luma, neg_rad_phase):
+    """Compute max(luma, 0) * (-radians(phase)) in float32 in a single pass."""
+    n = luma.shape[0]
+    rot = np.empty(n, dtype=np.float32)
+    zero = np.float32(0.0)
+    scale_f32 = np.float32(neg_rad_phase)
+    for i in range(n):
+        lv = luma[i]
+        if lv < zero:
+            lv = zero
+        rot[i] = lv * scale_f32
+    return rot
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_u16(samples, luma, chroma, slope, anchor, luma_gain,
+                             out_scale, out_zero, vsync_ire):
+    """Fused gain-only chroma DG + optional luma gain directly on uint16 TBC samples."""
+    n = samples.shape[0]
+    out = np.empty(n, dtype=np.uint16)
+    inv_scale = 1.0 / out_scale
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(samples[i]) - out_zero) * inv_scale + vsync_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        c = chroma[i]
+        val = ire + (numerator / (1.0 + slope * lv) - 1.0) * c
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        u = (val - vsync_ire) * out_scale + out_zero + 0.5
+        if u < 0.0:
+            u = 0.0
+        elif u > 65535.0:
+            u = 65535.0
+        out[i] = np.uint16(u)
+    return out
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_phase_u16(samples, luma, cos_rotation, sin_rotation,
+                                   chroma, quadrature, slope, anchor, luma_gain,
+                                   out_scale, out_zero, vsync_ire):
+    """Fused gain+phase chroma DG + optional luma gain directly on uint16 TBC samples."""
+    n = samples.shape[0]
+    out = np.empty(n, dtype=np.uint16)
+    inv_scale = 1.0 / out_scale
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(samples[i]) - out_zero) * inv_scale + vsync_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        gain = numerator / (1.0 + slope * lv)
+        c = chroma[i]
+        val = (ire + (gain * cos_rotation[i] - 1.0) * c
+               - gain * sin_rotation[i] * quadrature[i])
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        u = (val - vsync_ire) * out_scale + out_zero + 0.5
+        if u < 0.0:
+            u = 0.0
+        elif u > 65535.0:
+            u = 65535.0
+        out[i] = np.uint16(u)
+    return out
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_hz(hz_samples, luma, chroma, slope, anchor, luma_gain,
+                            ire0, hz_ire):
+    """Fused gain-only chroma DG + optional luma gain directly on Hz samples -> float32."""
+    n = hz_samples.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    inv_hz_ire = 1.0 / hz_ire
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(hz_samples[i]) - ire0) * inv_hz_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        c = chroma[i]
+        val = ire + (numerator / (1.0 + slope * lv) - 1.0) * c
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        out[i] = np.float32(val * hz_ire + ire0)
+    return out
+
+
+@njit(cache=True, nogil=True, fastmath=True)
+def equalise_chroma_gain_phase_hz(hz_samples, luma, cos_rotation, sin_rotation,
+                                  chroma, quadrature, slope, anchor, luma_gain,
+                                  ire0, hz_ire):
+    """Fused gain+phase chroma DG + optional luma gain directly on Hz samples -> float32."""
+    n = hz_samples.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    inv_hz_ire = 1.0 / hz_ire
+    numerator = 1.0 + slope * anchor
+    g_luma = luma_gain - 1.0
+    do_luma = luma_gain != 1.0
+    for i in range(n):
+        ire = (np.float64(hz_samples[i]) - ire0) * inv_hz_ire
+        lv = luma[i]
+        if lv < 0.0:
+            lv = 0.0
+        gain = numerator / (1.0 + slope * lv)
+        c = chroma[i]
+        val = (ire + (gain * cos_rotation[i] - 1.0) * c
+               - gain * sin_rotation[i] * quadrature[i])
+        if do_luma:
+            ll = ire - c
+            if ll > 0.0:
+                val += g_luma * ll
+        out[i] = np.float32(val * hz_ire + ire0)
+    return out
+
+
+@njit(nogil=True, cache=True)
+def clip_and_centre_f32(demod, lo, hi, centre, centred):
+    """Clip ``demod`` to ``[lo, hi]`` and subtract ``centre`` into ``centred``
+    (float32) in one pass, without mutating ``demod``."""
+    n = demod.shape[0]
+    lo32 = np.float32(lo)
+    hi32 = np.float32(hi)
+    c32 = np.float32(centre)
+    for i in range(n):
+        v = demod[i]
+        if v < lo32:
+            v = lo32
+        elif v > hi32:
+            v = hi32
+        centred[i] = v - c32
+
+
+@njit(nogil=True, cache=True)
+def clip_cut_to_int16(arr, start, stop):
+    """Slice ``arr[start:stop]``, clip to ``[-32768, 32767]``, and cast to int16."""
+    n = stop - start
+    out = np.empty(n, dtype=np.int16)
+    lo = np.float32(-32768.0)
+    hi = np.float32(32767.0)
+    for i in range(n):
+        v = arr[start + i]
+        if v < lo:
+            v = lo
+        elif v > hi:
+            v = hi
+        out[i] = np.int16(v)
+    return out
+
+
+@njit(nogil=True, cache=True)
+def pack_video_out(out_f32, video_results, dc, demod, start, stop, full_rate, has_pilot):
+    """Fill the float32 columns of demodblock's structured video array over
+    ``[start, stop)`` in one sequential pass.
+
+    ``out_f32`` is a ``(stop - start, n_cols)`` float32 view of the record
+    array whose leading columns are ``demod, demod_raw, demod_05,
+    demod_burst`` (plus ``demod_pilot`` when ``has_pilot`` is True).
+    """
+    n = stop - start
+    dc0 = dc[0]
+    dc1 = dc[1]
+    dc2 = dc[2]
+    has_dc0 = dc0 != np.float32(0.0)
+    has_dc1 = dc1 != np.float32(0.0)
+    has_dc2 = dc2 != np.float32(0.0)
+    v0 = video_results[0]
+    v1 = video_results[1]
+    v2 = video_results[2]
+    half_last = demod.shape[0] - 1
+
+    if has_pilot:
+        dc3 = dc[3]
+        has_dc3 = dc3 != np.float32(0.0)
+        v3 = video_results[3]
+        for i in range(n):
+            j = start + i
+            out_f32[i, 0] = v0[j] + dc0 if has_dc0 else v0[j]
+            if full_rate:
+                out_f32[i, 1] = demod[j]
+            else:
+                idx = (j + 1) >> 1
+                if idx > half_last:
+                    idx = half_last
+                out_f32[i, 1] = demod[idx]
+            out_f32[i, 2] = v1[j] + dc1 if has_dc1 else v1[j]
+            out_f32[i, 3] = v2[j] + dc2 if has_dc2 else v2[j]
+            out_f32[i, 4] = v3[j] + dc3 if has_dc3 else v3[j]
+    else:
+        for i in range(n):
+            j = start + i
+            out_f32[i, 0] = v0[j] + dc0 if has_dc0 else v0[j]
+            if full_rate:
+                out_f32[i, 1] = demod[j]
+            else:
+                idx = (j + 1) >> 1
+                if idx > half_last:
+                    idx = half_last
+                out_f32[i, 1] = demod[idx]
+            out_f32[i, 2] = v1[j] + dc1 if has_dc1 else v1[j]
+            out_f32[i, 3] = v2[j] + dc2 if has_dc2 else v2[j]
+
+
+@njit(nogil=True, cache=True)
+def scale_to_spec_levels(samples, blank_dec, gain, blank16):
+    """Linearly remap decoder samples into the CVBS float64 working domain in one pass."""
+    n = samples.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        out[i] = (np.float64(samples[i]) - blank_dec) * gain + blank16
+    return out
+
+
+@njit(nogil=True, cache=True)
+def encode_cvbs_u10(frame, lo, hi):
+    """Quantise a float64 CVBS working-domain frame to int16 (CVBS_U10_4FSC) in one pass."""
+    n = frame.shape[0]
+    out = np.empty(n, dtype=np.int16)
+    n_clamped = 0
+    check_reserved = hi > 1019.0
+    for i in range(n):
+        v = frame[i] * 0.015625
+        if v < lo:
+            v = lo
+            n_clamped += 1
+        elif v > hi:
+            v = hi
+            n_clamped += 1
+        code = np.rint(v)
+        if check_reserved and 1019.0 < code <= 1023.0:
+            code = 1019.0 if v < 1021.5 else 1024.0
+            n_clamped += 1
+        out[i] = np.int16(code)
+    return out, n_clamped
+
+
+@njit(nogil=True, cache=True)
+def encode_cvbs_u16(frame, lo, hi):
+    """Quantise a float64 CVBS working-domain frame to uint16<<6 (CVBS_U16_4FSC) in one pass."""
+    n = frame.shape[0]
+    out = np.empty(n, dtype=np.uint16)
+    n_clamped = 0
+    for i in range(n):
+        v = frame[i] * 0.015625
+        if v < lo:
+            v = lo
+            n_clamped += 1
+        elif v > hi:
+            v = hi
+            n_clamped += 1
+        code = np.int32(np.rint(v))
+        out[i] = np.uint16(code << 6)
+    return out, n_clamped
+
+
+@njit(nogil=True, cache=True)
+def band_mean_power(spectrum, lo, hi):
+    """Mean squared magnitude |spectrum[lo:hi]|^2, accumulated in float64."""
+    count = hi - lo
+    if count <= 0:
+        return 0.0
+    acc = 0.0
+    for i in range(lo, hi):
+        v = spectrum[i]
+        re = np.float64(v.real)
+        im = np.float64(v.imag)
+        acc += re * re + im * im
+    return acc / count
 
 
 if __name__ == "__main__":

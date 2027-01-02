@@ -229,8 +229,13 @@ def test_the_folded_filter_halves_everything_but_dc_and_nyquist():
     rf = RFDecode(system="PAL", decode_digital_audio=True)
     full, half = rf.Filters["Fefm"], rf.Filters["Fefm_half"]
     assert half.shape[0] == rf.blocklen // 2 + 1
-    np.testing.assert_array_equal(half[1:-1], full[1:rf.blocklen // 2] * 0.5)
-    assert half[0] == full[0].real and half[-1] == full[rf.blocklen // 2].real
+    assert half.dtype == np.complex64
+    np.testing.assert_array_equal(
+        half[1:-1], (full[1 : rf.blocklen // 2] * 0.5).astype(np.complex64)
+    )
+    assert half[0] == np.complex64(full[0].real) and half[-1] == np.complex64(
+        full[rf.blocklen // 2].real
+    )
 
 
 def test_the_centring_offset_is_transparent():
@@ -305,7 +310,8 @@ def _legacy_inverse_input(rf, signal, mtf_level, notch):
         full[: rf.blocklen // 2 + 1] = response
         filt *= full
     elif mtf_level:
-        filt *= rf.Filters["MTF"] ** mtf_level
+        mtf = rf.Filters["MTF"] ** mtf_level
+        filt *= mtf.astype(np.complex64 if np.iscomplexobj(mtf) else np.float32)
     return filt
 
 

@@ -447,7 +447,9 @@ def _decode_field_worker(seq, start, raw_span, span_begin, mtf_level,
             f.precomputed_dropouts = f.dropout_detect()
 
         if cfg["useAGC"] and f.isFirstField and f.sync_confidence > 80:
-            f.precomputed_levels = detect_levels(rf, f, cfg["output_lines"])
+            f.precomputed_levels = detect_levels(
+                rf, f, cfg["output_lines"], return_measured=True
+            )
 
         f.precomputed_vits = precompute_vits(f, cfg.get("vits_measures", ()))
 

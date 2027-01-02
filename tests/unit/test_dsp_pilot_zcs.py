@@ -73,3 +73,17 @@ def test_half_period_follows_the_line_length():
     nominal = FREQ / PILOT_MHZ / 2
     np.testing.assert_allclose(plen[2:], nominal * 1.001, rtol=1e-9)
     np.testing.assert_allclose(plen[:2], nominal, rtol=1e-9)
+
+
+def test_nonzero_lineoffset_reads_from_shifted_lineloc():
+    n = 16
+    speed = 1.0 + np.linspace(-1e-3, 1e-3, n + 4)
+    pilot, linelocs = _line_locked_pilot(speed)
+
+    zcs_off, plen_off = refine_pilot_zcs(
+        pilot, linelocs, n, LENGTH_PX, FREQ, LINELEN, PILOT_MHZ, lineoffset=2
+    )
+    assert zcs_off.shape == (n,)
+    assert plen_off.shape == (n,)
+    assert np.all(np.isfinite(zcs_off))
+    assert _circular_spread(zcs_off[2:]) < 0.01
