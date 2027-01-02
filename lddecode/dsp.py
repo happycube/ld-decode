@@ -3,6 +3,7 @@
 Originally split out of utils.py, which now only re-exports it.
 """
 
+from functools import lru_cache
 import math
 from math import tau
 
@@ -496,9 +497,24 @@ def readout_cutoff_from_tilt(ratio, f_lo, f_hi,
     if not np.isfinite(ratio) or ratio <= 1.0:
         return None
 
+    _, otf = readout_otf_table(rim_intensity)
+    n_m1 = len(otf) - 1
+    af_lo = abs(float(f_lo))
+    af_hi = abs(float(f_hi))
+
+    def otf_at(af, fc):
+        u = af / fc
+        if u >= 1.0:
+            return 0.0
+        pos = u * n_m1
+        idx = int(pos)
+        if idx >= n_m1:
+            return float(otf[n_m1])
+        return float(otf[idx] + (pos - idx) * (otf[idx + 1] - otf[idx]))
+
     def tilt(fc):
-        return readout_otf(f_lo, fc, rim_intensity) / max(
-            readout_otf(f_hi, fc, rim_intensity), 1e-12)
+        h_hi = otf_at(af_hi, fc)
+        return otf_at(af_lo, fc) / (h_hi if h_hi > 1e-12 else 1e-12)
 
     lo, hi = f_hi * 1.0001, f_hi * 50.0
     if tilt(hi) > ratio or tilt(lo) < ratio:
@@ -589,6 +605,87 @@ def carrier_amplitude(segment, fs_hz, lo_hz=5e6, hi_hz=12e6):
     return (m * m - v) ** 0.25
 
 
+@lru_cache(maxsize=64)
+def _sideband_basis(n, fs_hz, carrier_hz, tone_hz, probe_hz):
+    """Real and imaginary halves of the 6-frequency Hann-windowed DFT basis
+    used by ``tone_sideband_powers``, as contiguous ``(n, 6)`` float64 arrays."""
+    w = np.hanning(n)
+    t = np.arange(n, dtype=np.float64) / fs_hz
+    lo, hi = carrier_hz - tone_hz, carrier_hz + tone_hz
+    freqs = np.array([lo, hi, lo - probe_hz, lo + probe_hz,
+                      hi - probe_hz, hi + probe_hz], dtype=np.float64)
+    basis = w * np.exp(-2j * np.pi * freqs[:, None] * t) * (2.0 / w.sum())
+    return (
+        np.ascontiguousarray(basis.T.real),
+        np.ascontiguousarray(basis.T.imag),
+    )
+
+
+@njit(cache=True, nogil=True)
+def gather_line_segments(
+    rawdata,
+    linelocs,
+    start_line,
+    end_line,
+    lineoffset,
+    limit_line,
+    rf_linelen,
+    samplesperline,
+    b0_us,
+    len_us,
+    delay,
+):
+    """Extract fixed-width raw RF segments across ``[start_line, end_line)``
+    matching ``Field.lineslice(line, b0_us, len_us)`` shifted back by ``delay``.
+
+    Returns a contiguous ``(count, min_len)`` float64 array (or ``(0, 0)`` if
+    no line fits within ``rawdata``).
+    """
+    n_ll = linelocs.shape[0]
+    raw_len = rawdata.shape[0]
+    max_n = end_line - start_line
+    if max_n <= 0 or n_ll < 2:
+        return np.empty((0, 0), dtype=np.float64)
+
+    starts = np.empty(max_n, dtype=np.int64)
+    count = 0
+    min_len = raw_len + 1
+    len_px = len_us * samplesperline * rf_linelen
+
+    for line in range(start_line, end_line):
+        line_adj = line + lineoffset
+        if line_adj >= n_ll:
+            break
+        if line_adj >= limit_line or line_adj + 1 >= n_ll:
+            ll = linelocs[line_adj] - linelocs[line_adj - 1] if line_adj > 0 else rf_linelen
+        elif line_adj > 0:
+            ll = (linelocs[line_adj + 1] - linelocs[line_adj - 1]) * 0.5
+        else:
+            ll = linelocs[1] - linelocs[0]
+        if ll <= 0.0:
+            ll = rf_linelen
+
+        begin = linelocs[line_adj] + b0_us * samplesperline * ll
+        start = int(begin) - delay
+        stop = int(begin + len_px + 1.0) - delay
+        if start >= 0 and stop <= raw_len and stop > start:
+            seg_len = stop - start
+            starts[count] = start
+            count += 1
+            if seg_len < min_len:
+                min_len = seg_len
+
+    if count == 0 or min_len <= 0:
+        return np.empty((0, 0), dtype=np.float64)
+
+    out = np.empty((count, min_len), dtype=np.float64)
+    for k in range(count):
+        s = starts[k]
+        for j in range(min_len):
+            out[k, j] = np.float64(rawdata[s + j])
+    return out
+
+
 def tone_sideband_powers(segments, fs_hz, carrier_hz, tone_hz,
                          probe_hz=1.0e6):
     """The mean powers of the first lower and upper FM sidebands of a tone,
@@ -609,14 +706,12 @@ def tone_sideband_powers(segments, fs_hz, carrier_hz, tone_hz,
     if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] < 16:
         return None
     x = x - x.mean(axis=1, keepdims=True)
-    n = x.shape[1]
-    w = np.hanning(n)
-    t = np.arange(n) / fs_hz
-    lo, hi = carrier_hz - tone_hz, carrier_hz + tone_hz
-    freqs = np.array([lo, hi, lo - probe_hz, lo + probe_hz,
-                      hi - probe_hz, hi + probe_hz])
-    basis = w * np.exp(-2j * np.pi * freqs[:, None] * t) * (2.0 / w.sum())
-    p = np.mean(np.abs(x @ basis.T) ** 2, axis=0)
+    br, bi = _sideband_basis(
+        x.shape[1], float(fs_hz), float(carrier_hz), float(tone_hz), float(probe_hz)
+    )
+    xr = x @ br
+    xi = x @ bi
+    p = np.mean(xr * xr + xi * xi, axis=0)
     noise_lo, noise_hi = 0.5 * (p[2] + p[3]), 0.5 * (p[4] + p[5])
     return (float(p[0] - noise_lo), float(p[1] - noise_hi),
             float(noise_lo), float(noise_hi))
@@ -1499,6 +1594,145 @@ def equalise_chroma_gain_phase_hz(hz_samples, luma, cos_rotation, sin_rotation,
                 val += g_luma * ll
         out[i] = np.float32(val * hz_ire + ire0)
     return out
+
+
+@njit(nogil=True, cache=True)
+def clip_and_centre_f32(demod, lo, hi, centre, centred):
+    """Clip ``demod`` to ``[lo, hi]`` and subtract ``centre`` into ``centred``
+    (float32) in one pass, without mutating ``demod``."""
+    n = demod.shape[0]
+    lo32 = np.float32(lo)
+    hi32 = np.float32(hi)
+    c32 = np.float32(centre)
+    for i in range(n):
+        v = demod[i]
+        if v < lo32:
+            v = lo32
+        elif v > hi32:
+            v = hi32
+        centred[i] = v - c32
+
+
+@njit(nogil=True, cache=True)
+def clip_cut_to_int16(arr, start, stop):
+    """Slice ``arr[start:stop]``, clip to ``[-32768, 32767]``, and cast to int16."""
+    n = stop - start
+    out = np.empty(n, dtype=np.int16)
+    lo = np.float32(-32768.0)
+    hi = np.float32(32767.0)
+    for i in range(n):
+        v = arr[start + i]
+        if v < lo:
+            v = lo
+        elif v > hi:
+            v = hi
+        out[i] = np.int16(v)
+    return out
+
+
+@njit(nogil=True, cache=True)
+def pack_video_out(out_f32, video_results, dc, demod, start, stop, full_rate, has_pilot):
+    """Fill the float32 columns of demodblock's structured video array over
+    ``[start, stop)`` in one sequential pass.
+
+    ``out_f32`` is a ``(stop - start, n_cols)`` float32 view of the record
+    array whose leading columns are ``demod, demod_raw, demod_05,
+    demod_burst`` (plus ``demod_pilot`` when ``has_pilot`` is True).
+    """
+    n = stop - start
+    dc0 = dc[0]
+    dc1 = dc[1]
+    dc2 = dc[2]
+    has_dc0 = dc0 != np.float32(0.0)
+    has_dc1 = dc1 != np.float32(0.0)
+    has_dc2 = dc2 != np.float32(0.0)
+    v0 = video_results[0]
+    v1 = video_results[1]
+    v2 = video_results[2]
+    half_last = demod.shape[0] - 1
+
+    if has_pilot:
+        dc3 = dc[3]
+        has_dc3 = dc3 != np.float32(0.0)
+        v3 = video_results[3]
+        for i in range(n):
+            j = start + i
+            out_f32[i, 0] = v0[j] + dc0 if has_dc0 else v0[j]
+            if full_rate:
+                out_f32[i, 1] = demod[j]
+            else:
+                idx = (j + 1) >> 1
+                if idx > half_last:
+                    idx = half_last
+                out_f32[i, 1] = demod[idx]
+            out_f32[i, 2] = v1[j] + dc1 if has_dc1 else v1[j]
+            out_f32[i, 3] = v2[j] + dc2 if has_dc2 else v2[j]
+            out_f32[i, 4] = v3[j] + dc3 if has_dc3 else v3[j]
+    else:
+        for i in range(n):
+            j = start + i
+            out_f32[i, 0] = v0[j] + dc0 if has_dc0 else v0[j]
+            if full_rate:
+                out_f32[i, 1] = demod[j]
+            else:
+                idx = (j + 1) >> 1
+                if idx > half_last:
+                    idx = half_last
+                out_f32[i, 1] = demod[idx]
+            out_f32[i, 2] = v1[j] + dc1 if has_dc1 else v1[j]
+            out_f32[i, 3] = v2[j] + dc2 if has_dc2 else v2[j]
+
+
+@njit(nogil=True, cache=True)
+def scale_to_spec_levels(samples, blank_dec, gain, blank16):
+    """Linearly remap decoder samples into the CVBS float64 working domain in one pass."""
+    n = samples.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        out[i] = (np.float64(samples[i]) - blank_dec) * gain + blank16
+    return out
+
+
+@njit(nogil=True, cache=True)
+def encode_cvbs_u10(frame, lo, hi):
+    """Quantise a float64 CVBS working-domain frame to int16 (CVBS_U10_4FSC) in one pass."""
+    n = frame.shape[0]
+    out = np.empty(n, dtype=np.int16)
+    n_clamped = 0
+    check_reserved = hi > 1019.0
+    for i in range(n):
+        v = frame[i] * 0.015625
+        if v < lo:
+            v = lo
+            n_clamped += 1
+        elif v > hi:
+            v = hi
+            n_clamped += 1
+        code = np.rint(v)
+        if check_reserved and 1019.0 < code <= 1023.0:
+            code = 1019.0 if v < 1021.5 else 1024.0
+            n_clamped += 1
+        out[i] = np.int16(code)
+    return out, n_clamped
+
+
+@njit(nogil=True, cache=True)
+def encode_cvbs_u16(frame, lo, hi):
+    """Quantise a float64 CVBS working-domain frame to uint16<<6 (CVBS_U16_4FSC) in one pass."""
+    n = frame.shape[0]
+    out = np.empty(n, dtype=np.uint16)
+    n_clamped = 0
+    for i in range(n):
+        v = frame[i] * 0.015625
+        if v < lo:
+            v = lo
+            n_clamped += 1
+        elif v > hi:
+            v = hi
+            n_clamped += 1
+        code = np.int32(np.rint(v))
+        out[i] = np.uint16(code << 6)
+    return out, n_clamped
 
 
 @njit(nogil=True, cache=True)

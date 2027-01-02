@@ -17,6 +17,7 @@ import sys
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import lru_cache
 from textwrap import dedent
 
 import numpy as np
@@ -29,7 +30,7 @@ from .profiling import profile
 from .rfdecode import RFDecode
 from .field import (CHROMA_DG_ANCHOR_IRE, Field, FieldAnchor, FieldNTSC,
                     FieldPAL, chroma_dg_output_picture, field_output_view)
-from .parallel import OrderedOutputLane
+from .parallel import OrderedOutputLane, WorkerBlockLRU
 from .cvbs import parse_build_version
 from .fileio import ldf_pipe
 from .filters import inrange
@@ -50,6 +51,12 @@ from .dsp import (FieldInfo, compute_mtf, concatenate_blocks, nb_abs,
                   video_eq_db)
 
 
+@lru_cache(maxsize=512)
+def _applied_eq_db_cached(applied_eq, freq_hz):
+    top = max(applied_eq[-1][0] + 1.0e6, freq_hz)
+    return float(video_eq_db(applied_eq, freq_hz, top))
+
+
 def applied_eq_db(applied_eq, freq_hz):
     """dB the video EQ described by the anchors applied_eq gave at freq_hz.
 
@@ -60,8 +67,9 @@ def applied_eq_db(applied_eq, freq_hz):
     """
     if not applied_eq:
         return 0.0
-    top = max(applied_eq[-1][0] + 1.0e6, freq_hz)
-    return float(video_eq_db(applied_eq, freq_hz, top))
+    if not isinstance(applied_eq, tuple):
+        applied_eq = tuple((float(f), float(g)) for f, g in applied_eq)
+    return _applied_eq_db_cached(applied_eq, float(freq_hz))
 
 
 def pool_reading(pool, entry, keep):
@@ -812,6 +820,10 @@ class LDdecode:
             getattr(self.rf, "rf_echo_cancel", False)
             and not getattr(self.rf, "_echo_manual", False)
         )
+        # Small LRU for inline/serial demod_read so consecutive field windows
+        # reuse their ~5-7 overlapping blocks (matching worker processes'
+        # WorkerBlockLRU).  Disabled under auto echo-cancel, which is stateful.
+        self._serial_block_lru = None if self._auto_echo else WorkerBlockLRU(capacity=8)
         self.block_cache = None
         if self.numthreads > 1 and not self._auto_echo:
             from .parallel import DemodBlockCache
@@ -3122,6 +3134,7 @@ class LDdecode:
         if self.cvbs_writer is None:
             picture = self._output_picture(picture, view)
         else:
+            view.dg_speculation_tolerance = self.dg_speculation_tolerance
             self._pair_cvbs_view(view)
 
         front_pool = getattr(self, "_efm_front_pool", None)
@@ -3364,35 +3377,46 @@ class LDdecode:
                 brange, MTF,
                 self.rf.DecoderParams.get("inverse_mtf_strength", 0.0),
                 self.rf.DecoderParams.get("video_eq_auto"))
-        elif self.block_cache is not None:
-            # Inline demod on this thread (field-job repair/redo path and
-            # warm-up with -t).  The raw window is read as ONE span under
-            # the shared reader lock: per-block reads would each queue
-            # behind the job dispatcher's large span reads and starve
-            # this thread for seconds.
+        else:
+            # Inline/serial demod: read the raw window as ONE contiguous span
+            # (taking the shared reader lock when a block cache exists so
+            # reads never queue behind the job dispatcher) and reuse overlapping
+            # blocks across consecutive fields via _serial_block_lru.
             span_begin = brange.start * blocksize
             span_len = (brange.stop - 1 - brange.start) * blocksize + self.rf.blocklen
-            with self.block_cache.read_lock:
+            if self.block_cache is not None:
+                with self.block_cache.read_lock:
+                    span = self.freader(self.infile, span_begin, span_len)
+            else:
                 span = self.freader(self.infile, span_begin, span_len)
 
             if span is None or len(span) < span_len:
                 blockdata = None
             else:
-                blockdata = []
-                for b in brange:
-                    off = (b - brange.start) * blocksize
-                    rawinput = span[off : off + self.rf.blocklen]
-                    blockdata.append(
-                        (rawinput, self._demod_raw_block(rawinput, MTF))
-                    )
-        else:
-            blockdata = []
-            for b in brange:
-                rawinput = self._read_raw_block(b)
-                if rawinput is None:
-                    blockdata = None
-                    break
-                blockdata.append((rawinput, self._demod_raw_block(rawinput, MTF)))
+                lru = getattr(self, "_serial_block_lru", None)
+                if lru is not None:
+                    dp = self.rf.DecoderParams
+                    veq = dp.get("video_eq_auto")
+                    imtf = dp.get("inverse_mtf_strength", 0.0)
+                    veq_key = tuple(veq) if veq else None
+                    setupcount = getattr(self.rf, "setupcount", 0)
+                    blockdata = []
+                    for b in brange:
+                        off = (b - brange.start) * blocksize
+                        rawinput = span[off : off + self.rf.blocklen]
+                        key = (b, MTF, imtf, veq_key, setupcount)
+                        demod = lru.get(
+                            key, lambda r=rawinput: self._demod_raw_block(r, MTF)
+                        )
+                        blockdata.append((rawinput, demod))
+                else:
+                    blockdata = []
+                    for b in brange:
+                        off = (b - brange.start) * blocksize
+                        rawinput = span[off : off + self.rf.blocklen]
+                        blockdata.append(
+                            (rawinput, self._demod_raw_block(rawinput, MTF))
+                        )
 
         truncated = False
         if blockdata is None:
@@ -3434,6 +3458,13 @@ class LDdecode:
         vertical sync it needs, are all in the file.  Every path reads
         the tail here, block by block, so a serial and a threaded decode
         see the same window."""
+        lru = getattr(self, "_serial_block_lru", None)
+        if lru is not None:
+            dp = self.rf.DecoderParams
+            veq = dp.get("video_eq_auto")
+            imtf = dp.get("inverse_mtf_strength", 0.0)
+            veq_key = tuple(veq) if veq else None
+            setupcount = getattr(self.rf, "setupcount", 0)
         blockdata = []
         for b in brange:
             if self.block_cache is not None:
@@ -3443,7 +3474,14 @@ class LDdecode:
                 rawinput = self._read_raw_block(b)
             if rawinput is None:
                 break
-            blockdata.append((rawinput, self._demod_raw_block(rawinput, MTF)))
+            if lru is not None:
+                key = (b, MTF, imtf, veq_key, setupcount)
+                demod = lru.get(
+                    key, lambda r=rawinput: self._demod_raw_block(r, MTF)
+                )
+            else:
+                demod = self._demod_raw_block(rawinput, MTF)
+            blockdata.append((rawinput, demod))
 
         if len(blockdata) * self.demod_blocksize < self.rf.linelen * self.output_lines:
             return None
@@ -4577,9 +4615,12 @@ class LDdecode:
 
     def _engine_chroma_dg(self):
         """The chroma DG (slope, phase) and VITS white-level gain field jobs
-        should correct the TBC picture under - None for CVBS output, whose
-        writer applies the correction itself on the 4fsc lattice."""
-        if self.output_cvbs:
+        should correct the output picture under - None for PAL CVBS output,
+        whose writer resamples onto the non-orthogonal 4fsc lattice and
+        applies the correction in downscale_cvbs.  NTSC CVBS uses the
+        line-locked 4fsc TBC picture directly, so field workers can apply
+        the correction in parallel."""
+        if self.output_cvbs and getattr(self.rf, "system", "PAL") == "PAL":
             return None
         return (
             float(self.rf.DecoderParams.get("chroma_dg_slope", 0.0)),

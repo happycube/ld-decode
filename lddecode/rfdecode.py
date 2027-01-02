@@ -51,10 +51,13 @@ from .dsp import (
     band_baseband,
     band_mean_power,
     band_subtract,
+    clip_and_centre_f32,
+    clip_cut_to_int16,
     coherent_line_estimate,
     unit_phasor,
     compute_mtf,
     genwave,
+    pack_video_out,
     readout_compensation,
     video_eq_db,
 )
@@ -671,6 +674,7 @@ class RFDecode:
         self.Filters = {}
         # The MTF response is built from Filters["MTF"], which is replaced here.
         self._mtf_response_cache = None
+        self._imtf_log_db_cache = {}
 
         # Use some shorthand to compact the code.
         SF = self.Filters
@@ -1105,13 +1109,22 @@ class RFDecode:
         that need to convert a measured response deviation into the
         strength that accounts for it divide by this.
         """
+        cache = getattr(self, "_imtf_log_db_cache", None)
+        if cache is not None:
+            got = cache.get(freq_hz)
+            if got is not None:
+                return got
         base = self.Filters.get("Finverse_mtf_base")
         if base is None:
             return 0.0
         index = int(round(freq_hz * self.blocklen / self.freq_hz))
         if not 0 <= index < len(base):
-            return 0.0
-        return float(20.0 * np.log10(np.abs(base[index])))
+            val = 0.0
+        else:
+            val = float(20.0 * np.log10(np.abs(base[index])))
+        if cache is not None:
+            cache[freq_hz] = val
+        return val
 
     def video_eq_2t_peak_gain(self, points):
         """Peak gain of the dynamic video EQ on an ideal 2T pulse.
@@ -2432,6 +2445,7 @@ class RFDecode:
                 indata_fft, self.Filters["Frfhpf_half"], out=scratch.half_product
             ),
             n=self.blocklen,
+            overwrite_x=True,
         )
         rv["rfhpf"] = rv["rfhpf"][
             self.blockcut - rotdelay : -self.blockcut_end - rotdelay
@@ -2468,7 +2482,9 @@ class RFDecode:
             block[:nrf] = indata_fft_filt
             hilbert = npfft.ifft(block)
         else:
-            hilbert = npfft.ifft(indata_fft_filt[: self.blocklen // 2])
+            hilbert = npfft.ifft(
+                indata_fft_filt[: self.blocklen // 2], overwrite_x=True
+            )
         demod = unwrap_hilbert32(hilbert, self.freq_hz_demod)
         # The image beat is carried beside demod, not taken out of it: every
         # measurement the servos and calibration make reads demod as main
@@ -2499,45 +2515,18 @@ class RFDecode:
         # and each channel's DC gain puts the offset back below, on the
         # copy into the record array that had to happen anyway.  Halves
         # the bytes of the largest stream in a decode.
-        # Cast on assignment into the record array rather than building float32
-        # copies first: np.rec.array() would copy those copies into the record
-        # array anyway, so each channel was passed over twice and a whole
-        # field-block of float32 temporaries was allocated to be thrown away.
-        # demod_raw is the unfiltered demod and carries no centring; the
-        # filtered channels take theirs back as they are copied (np.add into
-        # the record array field reads and writes exactly what the plain
-        # assignment did).
         # demod_raw is the unfiltered demod, and on the half-rate chain it is
         # piecewise constant over sample pairs: demod[m] is the phase advance
         # from analytic sample 2m-2 to 2m, so it is written back over the two
         # input-rate samples it was formed from, 2m-1 and 2m.  Its only reader
         # thresholds it (field.dropout_detect_demod), and that reader's bound
         # had to be re-chosen for the new statistic - see demod_absurd_hz.
+        has_pilot = self.system == "PAL"
         names = ["demod", "demod_raw", "demod_05", "demod_burst"]
-        filtered = [("demod", 0), ("demod_05", 1), ("demod_burst", 2)]
-        if self.system == "PAL":
+        if has_pilot:
             names.append("demod_pilot")
-            filtered.append(("demod_pilot", 3))
         if image_cancel:
             names.append("demod_image")
-
-        video_out = np.empty(bl, dtype=[(name, np.float32) for name in names])
-        # Taken before the clip below, which is the unfiltered channel's only
-        # reader and lets the clip run in place: demod is this block's own
-        # array, straight out of the discriminator, and clipping it where it
-        # lies deletes a blocklen float64 temporary instead of holding one.
-        if self.full_rate_demod:
-            video_out["demod_raw"] = demod
-        else:
-            # Written straight into the record array at both of the positions
-            # each estimate came from, rather than through np.repeat: the
-            # repeat would allocate a whole blocklen of float64 to be copied
-            # out of and thrown away, which is most of what the half-length
-            # discriminator just saved.
-            raw = video_out["demod_raw"]
-            raw[0::2] = demod
-            raw[1:-1:2] = demod[1:]
-            raw[-1] = demod[-1]
 
         centre = self.Filters["FVideo_rfft_centre"]
         centred = scratch.centred
@@ -2545,8 +2534,10 @@ class RFDecode:
         # bound is the point three-quarters of the way to the phase wrap, and
         # at 20 MSPS that is 15 MHz.  Against freq_hz it would sit above the
         # half-rate demod's whole range and never clip anything.
-        np.clip(demod, 1500000, self.freq_hz_demod * 0.75, out=demod)
-        np.subtract(demod, centre, out=centred)
+        # Clip + centre without mutating demod so pack_video_out can write
+        # demod_raw and all filtered channels in one sequential pass over
+        # only the kept [start:stop] slice.
+        clip_and_centre_f32(demod, 1500000.0, self.freq_hz_demod * 0.75, centre, centred)
         spectrum = npfft.rfft(centred)
         if self.AudioCarrierCancel and self.SysParams["analog_audio"]:
             self.audio_carrier_cancel(indata_fft, spectrum, centre)
@@ -2558,14 +2549,24 @@ class RFDecode:
             ),
             n=bl,
             axis=1,
+            overwrite_x=True,
         )
 
-        dc = self.Filters["FVideo_rfft_dc"]
-        for name, i in filtered:
-            if dc[i]:
-                np.add(video_results[i], dc[i], out=video_out[name])
-            else:
-                video_out[name] = video_results[i]
+        start = self.blockcut if cut else 0
+        stop = bl - self.blockcut_end if cut else bl
+        out_len = stop - start
+        video_out = np.empty(out_len, dtype=[(name, np.float32) for name in names])
+        out_f32 = video_out.view(np.float32).reshape(out_len, len(names))
+        pack_video_out(
+            out_f32,
+            video_results,
+            self.Filters["FVideo_rfft_dc"],
+            demod,
+            start,
+            stop,
+            self.full_rate_demod,
+            has_pilot,
+        )
 
         if image_cancel:
             # The line as the demod channel's own filter passes it.
@@ -2575,13 +2576,10 @@ class RFDecode:
                 img_spec = npfft.rfft(image)
                 img_spec *= self.Filters["FVideo_rfft32"][0]
                 img_spec *= self.image_band(len(image))
-                video_out["demod_image"] = npfft.irfft(
-                    img_spec, n=bl, overwrite_x=True
-                )
+                img_time = npfft.irfft(img_spec, n=bl, overwrite_x=True)
+                video_out["demod_image"] = img_time[start:stop]
 
-        rv["video"] = (
-            video_out[self.blockcut : -self.blockcut_end] if cut else video_out
-        )
+        rv["video"] = video_out
 
         if self.decode_digital_audio:
             # One real transform, not a complex one: Fefm is one-sided,
@@ -2593,10 +2591,9 @@ class RFDecode:
                     indata_fft, self.Filters["Fefm_half"], out=scratch.half_product
                 ),
                 n=self.blocklen,
+                overwrite_x=True,
             )
-            if cut:
-                efm_out = efm_out[self.blockcut : -self.blockcut_end]
-            rv["efm"] = np.int16(np.clip(efm_out, -32768, 32767))
+            rv["efm"] = clip_cut_to_int16(efm_out, start, stop)
 
         # NOTE: AC3 RF is demodulated from the raw input samples at write time
         # (see LDdecode.AC3demodulate), not from the demod outputs here.
@@ -2620,7 +2617,7 @@ class RFDecode:
             audio_out["audio_left"] = stage1_out[0]
             audio_out["audio_right"] = stage1_out[1]
 
-            fdiv = video_out.shape[0] // audio_out.shape[0]
+            fdiv = bl // audio_out.shape[0]
             rv["audio"] = (
                 audio_out[self.blockcut // fdiv : -self.blockcut_end // fdiv]
                 if cut

@@ -257,3 +257,36 @@ def test_engine_adopts_a_new_pair_for_later_dispatches():
         assert engine._chroma_dg is None
     finally:
         engine.stop()
+
+
+def test_cvbs_picture_reuses_matching_worker_dg_and_discards_stale(corrector):
+    raw = np.arange(8, dtype=np.uint16)
+    corrected = np.full(8, 7, dtype=np.uint16)
+    field = types.SimpleNamespace(
+        rf=types.SimpleNamespace(
+            DecoderParams={
+                "vsync_ire": VSYNC_IRE,
+                "chroma_dg_slope": 0.002,
+                "chroma_dg_phase": 0.04,
+                "luma_level_gain": 1.0,
+            }
+        ),
+        dspicture=raw,
+        chroma_dg_applied=(0.002, 0.04, VSYNC_IRE, 1.0),
+    )
+
+    # Matching key from a worker: kept directly without recomputing.
+    assert F.Field.chroma_dg_cvbs_picture(field, corrected) is corrected
+    assert corrector == []
+
+    # Servo returned to zero after worker applied DG: raw dspicture restored.
+    field.rf.DecoderParams["chroma_dg_slope"] = 0.0
+    field.rf.DecoderParams["chroma_dg_phase"] = 0.0
+    assert F.Field.chroma_dg_cvbs_picture(field, corrected) is raw
+    assert corrector == []
+
+    # Servo moved to a new slope: re-corrected from raw dspicture.
+    field.rf.DecoderParams["chroma_dg_slope"] = 0.005
+    out = F.Field.chroma_dg_cvbs_picture(field, corrected)
+    assert len(corrector) == 1 and corrector[0][0] is raw
+    np.testing.assert_array_equal(out, raw + 1000)

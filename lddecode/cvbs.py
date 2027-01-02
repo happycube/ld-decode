@@ -70,9 +70,15 @@ def pal_lattice_positions(n_samples, origin_lines=Fraction(0)):
 import os
 import sqlite3
 import struct
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+
+from .dsp import encode_cvbs_u10, encode_cvbs_u16, scale_to_spec_levels
+
+_NTSC_BURST_EXP = np.exp(-0.5j * np.pi * np.arange(72, 108))
+_PAL_BURST_EXP = np.exp(-0.5j * np.pi * np.arange(40))
 
 
 _META_SCHEMA = """
@@ -188,46 +194,32 @@ def encode_cvbs_frame(frame, sample_encoding, has_nonstandard_values=False):
     either way holds the same sample values.  Pure: no file access and no
     writer state, so the quantisation is unit-testable on its own.
     """
-    # The working domain is 10-bit * 64, so this is the sample value itself.
-    frame_10 = frame / 64.0
+    frame_f64 = np.ascontiguousarray(frame, dtype=np.float64)
 
     # Nothing goes below 4 on any path: the bottom reserved codes (0-3) sit
     # directly under it, and a floor anywhere lower lets sync-tip noise
     # straddle them.  CVBS file format specification -
     # sample-encoding-presets: protected values 0-3 and 1020-1023.
-    lo = CVBS_CLAMP_LO10
-    if sample_encoding == "CVBS_U10_4FSC" and has_nonstandard_values:
-        hi = CVBS_U10_CONTAINER_MAX
-    else:
-        hi = CVBS_CLAMP_HI10
-
-    n_clamped = int(np.count_nonzero((frame_10 < lo) | (frame_10 > hi)))
-    if n_clamped:
-        frame_10 = np.clip(frame_10, lo, hi)
-    codes = np.round(frame_10)
-
-    if hi > CVBS_CLAMP_HI10:
-        # The headroom lies above 1023; the reserved codes below it stay
-        # reserved.  A sample that would round onto one goes to the nearest
-        # code either side (1020-1021 -> 1019, 1022-1023 -> 1024).
-        high = (codes > CVBS_CLAMP_HI10) & (codes <= 1023)
-        n_reserved = int(np.count_nonzero(high))
-        if n_reserved:
-            codes = np.where(
-                high, np.where(frame_10 < 1021.5, CVBS_CLAMP_HI10, 1024.0),
-                codes)
-            n_clamped += n_reserved
-    frame_10 = codes
-
+    lo = float(CVBS_CLAMP_LO10)
     if sample_encoding == "CVBS_U10_4FSC":
-        return frame_10.astype("<i2").tobytes(), n_clamped
+        hi = float(
+            CVBS_U10_CONTAINER_MAX if has_nonstandard_values else CVBS_CLAMP_HI10
+        )
+        codes, n_clamped = encode_cvbs_u10(frame_f64, lo, hi)
+        if sys.byteorder != "little":
+            codes = codes.astype("<i2")
+        return codes.tobytes(), int(n_clamped)
+
     # Scale the quantised code into the container.  Rounding to 16 bits and
     # masking the low six bits off would floor rather than round, biasing
     # every sample down by up to one code (about 0.17 IRE) against the
     # CVBS_U10_4FSC path for the same decode.
     # CVBS file format specification - sample-encoding-presets:
     # u16 = value_10bit * 64.
-    return (frame_10.astype(np.int32) << 6).astype("<u2").tobytes(), n_clamped
+    codes, n_clamped = encode_cvbs_u16(frame_f64, lo, float(CVBS_CLAMP_HI10))
+    if sys.byteorder != "little":
+        codes = codes.astype("<u2")
+    return codes.tobytes(), int(n_clamped)
 
 
 #: Optional per-run outputs written next to <basename>.cvbs.
@@ -615,7 +607,9 @@ class CVBSWriter:
         blank_dec = float(f.hz_to_output(f.rf.DecoderParams["ire0"]))
         white_dec = float(f.hz_to_output(f.rf.iretohz(100.0)))
         gain = (self.white16 - self.blank16) / (white_dec - blank_dec)
-        return (x.astype(np.float64) - blank_dec) * gain + self.blank16
+        return scale_to_spec_levels(
+            np.ascontiguousarray(x), blank_dec, gain, float(self.blank16)
+        )
 
     def _write_frame(self, frame):
         """Encode and write one frame; False if it was dropped instead."""
@@ -645,16 +639,18 @@ class CVBSWriter:
         too weak.  Adjacent-line burst products cancel the PAL V-switch:
         b_k * b_(k+1) has phase 2*theta_burst_axis.
         """
-        x = field_a_lattice.astype(np.float64)
         spl = 709379.0 / 625.0
+        n_total = len(field_a_lattice)
+        # (-1j)**(m % 4) is exact for exp(-0.5j * pi * m)
+        rot4 = (1.0 + 0.0j, -1.0j, -1.0 + 0.0j, 1.0j)
         bursts = []
         for k in range(30, 120):
             j0 = int(np.ceil(k * spl))
-            seg = x[j0 + 98: j0 + 138]          # EBU burst window
-            if len(seg) < 40:
+            s0 = j0 + 98
+            if s0 + 40 > n_total:
                 break
-            n = np.arange(j0 + 98, j0 + 138)
-            b = np.mean((seg - np.mean(seg)) * np.exp(-0.5j * np.pi * n))
+            seg = np.asarray(field_a_lattice[s0 : s0 + 40], dtype=np.float64)
+            b = np.mean((seg - np.mean(seg)) * _PAL_BURST_EXP) * rot4[s0 & 3]
             bursts.append(b)
         if len(bursts) < 20:
             return None
@@ -721,17 +717,14 @@ class CVBSWriter:
 
     def _measure_ntsc_lock(self, frame):
         """Record the frame's line-referenced burst phase residual."""
-        x = frame.astype(np.float64)
-        phasors = []
-        for k in range(40, 200, 2):
-            seg = x[k * 910 + 72: k * 910 + 108]
-            if len(seg) < 36:
-                return
-            n = np.arange(72, 108)
-            b = np.mean((seg - np.mean(seg)) * np.exp(-0.5j * np.pi * n))
-            phasors.append(b)
-        p = np.sum(phasors)
-        if np.abs(p) < 40 * len(phasors) / 4:
+        if len(frame) < 199 * 910:
+            return
+        segs = np.asarray(
+            frame[40 * 910 : 199 * 910], dtype=np.float64
+        ).reshape(159, 910)[::2, 72:108]
+        segs_centered = segs - segs.mean(axis=1, keepdims=True)
+        p = np.sum(np.mean(segs_centered * _NTSC_BURST_EXP, axis=1))
+        if np.abs(p) < 40 * 80 / 4:
             return
         measured = np.degrees(np.angle(p)) % 360.0
         # on the lattice whichever of its four phases the frame shows (the

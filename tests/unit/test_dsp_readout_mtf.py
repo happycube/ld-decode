@@ -180,3 +180,89 @@ def test_the_cutoff_is_recovered_from_the_burst_sidebands(cutoff):
     lo, hi = 8.1e6 - fsc, 8.1e6 + fsc
     ratio = dsp.readout_otf(lo, cutoff) / dsp.readout_otf(hi, cutoff)
     assert dsp.readout_cutoff_from_tilt(ratio, lo, hi) == pytest.approx(cutoff, rel=1e-6)
+
+
+def test_clip_and_centre_f32_matches_numpy_without_mutating_input():
+    rng = np.random.default_rng(42)
+    demod = rng.uniform(0.0, 20e6, size=1024).astype(np.float32)
+    original = demod.copy()
+    centred = np.empty_like(demod)
+    dsp.clip_and_centre_f32(demod, 1.5e6, 15e6, 8.1e6, centred)
+
+    np.testing.assert_array_equal(demod, original)
+    expected = np.clip(original, np.float32(1.5e6), np.float32(15e6)) - np.float32(8.1e6)
+    np.testing.assert_array_equal(centred, expected)
+
+
+def test_clip_cut_to_int16_matches_numpy_clip_and_cast():
+    arr = np.array([-40000.0, -32768.0, -12.7, 0.0, 12.7, 32767.0, 50000.0], dtype=np.float32)
+    got = dsp.clip_cut_to_int16(arr, 1, 6)
+    expected = np.int16(np.clip(arr[1:6], -32768, 32767))
+    np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("full_rate", [False, True])
+@pytest.mark.parametrize("has_pilot", [False, True])
+@pytest.mark.parametrize("cut", [False, True])
+def test_pack_video_out_matches_per_column_assignment(full_rate, has_pilot, cut):
+    rng = np.random.default_rng(123)
+    bl = 64
+    n_filt = 4 if has_pilot else 3
+    video_results = rng.normal(0.0, 1e5, size=(n_filt, bl)).astype(np.float32)
+    dc = np.array([8.1e6, 8.1e6, 0.0, 0.0][:n_filt], dtype=np.float32)
+    demod = rng.normal(8.1e6, 5e5, size=bl if full_rate else bl // 2).astype(np.float32)
+
+    names = ["demod", "demod_raw", "demod_05", "demod_burst"]
+    if has_pilot:
+        names.append("demod_pilot")
+    start, stop = (8, bl - 8) if cut else (0, bl)
+    out_len = stop - start
+
+    got = np.empty(out_len, dtype=[(n, np.float32) for n in names])
+    dsp.pack_video_out(
+        got.view(np.float32).reshape(out_len, len(names)),
+        video_results,
+        dc,
+        demod,
+        start,
+        stop,
+        full_rate,
+        has_pilot,
+    )
+
+    ref = np.empty(bl, dtype=[(n, np.float32) for n in names])
+    if full_rate:
+        ref["demod_raw"] = demod
+    else:
+        ref["demod_raw"][0::2] = demod
+        ref["demod_raw"][1:-1:2] = demod[1:]
+        ref["demod_raw"][-1] = demod[-1]
+    ref["demod"] = video_results[0] + dc[0]
+    ref["demod_05"] = video_results[1] + dc[1]
+    ref["demod_burst"] = video_results[2]
+    if has_pilot:
+        ref["demod_pilot"] = video_results[3]
+    np.testing.assert_array_equal(got, ref[start:stop])
+
+
+def test_gather_line_segments_matches_python_slicing():
+    rng = np.random.default_rng(99)
+    raw = rng.integers(-1000, 1000, size=100_000, dtype=np.int16)
+    linelocs = np.arange(40, dtype=np.float64) * 2000.0 + 500.0
+    rf_linelen = 2000.0
+    samplesperline = 1.0 / 63.555
+    b0_us, len_us, delay = 5.5, 2.1, 12
+
+    got = dsp.gather_line_segments(
+        raw, linelocs, 5, 25, 0, 35, rf_linelen, samplesperline, b0_us, len_us, delay
+    )
+    segs = []
+    for line in range(5, 25):
+        ll = 0.5 * (linelocs[line + 1] - linelocs[line - 1])
+        begin = linelocs[line] + b0_us * samplesperline * ll
+        length = len_us * samplesperline * rf_linelen
+        s0, s1 = int(begin) - delay, int(begin + length + 1) - delay
+        segs.append(raw[s0:s1])
+    min_n = min(len(s) for s in segs)
+    expected = np.stack([s[:min_n] for s in segs]).astype(np.float64)
+    np.testing.assert_array_equal(got, expected)

@@ -712,11 +712,21 @@ class Field:
         VITS white-level gain, for the NTSC CVBS writer, which takes the decoder's line-locked 4fsc
         rows as they are (PAL's correction runs inside downscale_cvbs
         instead).  Read at write time from this field's DecoderParams,
-        as the TBC path does; returns picture itself when no correction
-        is held."""
+        as the TBC path does; reuses a worker's pre-applied correction
+        when its key still matches, and returns picture itself when no
+        correction is held."""
         slope = float(self.rf.DecoderParams.get("chroma_dg_slope", 0.0))
         phase = float(self.rf.DecoderParams.get("chroma_dg_phase", 0.0))
         gain = float(self.rf.DecoderParams.get("luma_level_gain", 1.0))
+        if getattr(self, "chroma_dg_applied", None) is not None:
+            return chroma_dg_output_picture(
+                picture,
+                self,
+                slope,
+                phase,
+                tolerance=getattr(self, "dg_speculation_tolerance", None),
+                luma_gain=gain,
+            )
         if not output_correction_active(slope, phase, gain):
             return picture
         return apply_chroma_dg_correction_output(picture, self, slope, phase,
